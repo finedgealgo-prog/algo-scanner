@@ -28,9 +28,25 @@ from api import app  # noqa: E402  (runs api.py's module-level setup as-is)
 # Algo-only background loops; features/span_file.py and
 # features/backtest_engine.py stay on disk (shared features/ module) but the
 # scanner process doesn't need them running. api.py's own
-# _auto_start_alert_checker is skipped below — the chart domain (REST +
-# alert-checker background loop) has moved to algo.signals entirely (see
-# signal_main.py), so this process no longer mounts chart_api.py at all.
+# _auto_start_alert_checker is skipped below — that's api.py's own algo-side
+# checker, unrelated to chart_api.py's price/trendline alert-checker mounted
+# just below.
 SKIP_STARTUP_FUNCS = {"_span_params_startup", "_redis_prewarm", "_auto_start_alert_checker", "_auto_start_ticker"}
 
 app.router.on_startup = [f for f in app.router.on_startup if f.__name__ not in SKIP_STARTUP_FUNCS]
+
+
+# ── Chart domain (TradingView chart-state/alerts/symbol_search/
+# symbol_historical_chart, under /v1 — see chart_api.py) ────────────────────
+# REST-only mirror of the same chart_api.py router algo.signals mounts on
+# port 8005 and algo.simulator mirrors on port 8001 (chart_api.py is
+# symlinked in from ../shared/chart_api.py here too) — moved back onto this
+# process (chart_api.py's own docstring documents this as the original home:
+# scanner already imports the `scanner` package chart_data.py's historical-bars
+# functions need, and does no per-tick heavy work). The price/trendline
+# alert-checker background loop (start_chart_background_loops) stays owned
+# solely by algo.signals — this process only serves the REST surface, same
+# as algo.simulator's mirror.
+from chart_api import router as chart_router  # noqa: E402
+
+app.include_router(chart_router)

@@ -25,6 +25,7 @@ from .service import (
     rebalance_combained_portfolio,
     rebalance_portfolio,
     run_scanner_backtest,
+    run_bees_ratio_backtest,
     save_portfolio,
     backfill_stocks_list_kite_tokens,
     backfill_index_stocks_kite_tokens,
@@ -83,6 +84,18 @@ class RunBacktestRequest(BaseModel):
     stoploss_status: bool = False
     stoploss_percent: Optional[float] = None
     stoploss_rebalance_timing: str = "same_day"
+
+
+class BeesRatioBacktestRequest(BaseModel):
+    index: str
+    target_index: str
+    ratio: float
+    starting_capital: float = 1_000_000
+    rebalance_frequency: str = "monthly"
+    rebalance_date: Union[str, int] = "1"
+    alternative_rebalance_day: str = "next_day"
+    start_date: str
+    end_date: str
 
 
 class EodScoringRequest(BaseModel):
@@ -602,6 +615,16 @@ async def scanner_run_backtest(body: RunBacktestRequest) -> dict[str, Any]:
         if payload.get("max_price") is None and payload.get("stock_price_max"):
             payload["max_price"] = payload["stock_price_max"]
         return run_scanner_backtest(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/bees_ratio_backtest")
+async def scanner_bees_ratio_backtest(body: BeesRatioBacktestRequest) -> dict[str, Any]:
+    try:
+        return run_bees_ratio_backtest(body.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

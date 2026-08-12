@@ -7627,6 +7627,23 @@ _CHAIN_WATCH_LOCK = threading.Lock()
 _CHAIN_WATCH_TTL_SECONDS = 180.0   # stop refreshing a pair nobody's asked for in 3 minutes
 _CHAIN_REFRESH_IDLE_SLEEP_SECONDS = 2.0  # poll pace when there's nothing active to refresh
 
+# Same 09:10-15:35 IST / Mon-Fri convention shared/features/market_hours_scheduler.py
+# uses everywhere else in this codebase for "market hours" gating (5-min buffer
+# either side of NSE's real 09:15-15:30). NSE holidays aren't special-cased here
+# either, same as that scheduler — a holiday just means this loop stays idle all
+# day, which is harmless (nobody's watching a chain on a holiday to begin with).
+_CHAIN_MARKET_OPEN_HHMM = (9, 10)
+_CHAIN_MARKET_CLOSE_HHMM = (15, 35)
+
+
+def _is_nse_market_hours_now() -> bool:
+    now = datetime.now()
+    if now.weekday() >= 5:  # Sat/Sun
+        return False
+    open_t = now.replace(hour=_CHAIN_MARKET_OPEN_HHMM[0], minute=_CHAIN_MARKET_OPEN_HHMM[1], second=0, microsecond=0)
+    close_t = now.replace(hour=_CHAIN_MARKET_CLOSE_HHMM[0], minute=_CHAIN_MARKET_CLOSE_HHMM[1], second=0, microsecond=0)
+    return open_t <= now <= close_t
+
 
 async def _chain_refresh_loop() -> None:
     """
@@ -7638,8 +7655,20 @@ async def _chain_refresh_loop() -> None:
     loop doesn't add its own extra throttle beyond a small yield, since
     doing so on top of the shared gate would only slow refreshes down
     further for no benefit.
+
+    Gated to NSE market hours (_is_nse_market_hours_now) — outside that
+    window this is skipped entirely, even if some stale browser tab is still
+    hitting /scanner/rest-option-chain/... and keeping active_pairs non-empty.
+    Without this, this was the one Dhan-hitting loop in the whole app with no
+    market-hours check at all, unlike every other Dhan-facing background
+    monitor (ticker, chain collector, snapshot collector, ...), which all
+    already stop themselves at close via market_hours_scheduler.
     """
     while True:
+        if not _is_nse_market_hours_now():
+            await asyncio.sleep(_CHAIN_REFRESH_IDLE_SLEEP_SECONDS)
+            continue
+
         now = time.time()
         with _CHAIN_WATCH_LOCK:
             stale_keys = [k for k, ts in _CHAIN_WATCH_LAST_SEEN.items() if now - ts >= _CHAIN_WATCH_TTL_SECONDS]

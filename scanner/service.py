@@ -72,7 +72,7 @@ HISTORICAL_LOOKBACK_BUFFER_DAYS = 10
 # Dhan's scrip master (https://images.dhan.co/api-data/api-scrip-master.csv), segment IDX_I.
 DHAN_INDEX_SECURITY_IDS: dict[str, int] = {
     "NIFTY": 13, "BANKNIFTY": 25, "SENSEX": 51,
-    "FINNIFTY": 27, "MIDCPNIFTY": 11915,
+    "FINNIFTY": 27, "MIDCPNIFTY": 442,
     "NIFTY100": 17, "NIFTY200": 18, "NIFTY500": 19,
     "NIFTYMIDCAP50": 20, "NIFTYMIDCAP100": 37,
     "NIFTYNXT50": 38, "NIFTYSMLCAP100": 5,
@@ -560,41 +560,41 @@ def _load_kite_nse_instrument_map(kite) -> dict[str, dict[str, Any]]:
 
 
 def _load_scanner_index_master(db, nse_instrument_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Index/ETF identity + Dhan security id both come straight from
+    scanner_index_stocks (symbol, normalized_symbol, dhan_security_id,
+    dhan_segment) — a DB row is authoritative on its own, no hardcoded
+    SCANNER_INDEX_ALIASES lookup needed to recognize it. DEFAULT_SCANNER_INDEXES
+    below is only a safety-net for the handful of legacy indices that predate
+    this collection being the source of truth; it carries no Dhan id, so a
+    row that falls back to it simply gets skipped by the Dhan branch below
+    (dhan_security_id/dhan_segment empty) same as always having been missing.
+    """
     index_rows: dict[str, dict[str, Any]] = {}
 
     rows = list(
         db[INDEX_STOCKS_COLLECTION].find(
             {},
-            {"_id": 0, "filter_symbol": 1, "name": 1, "symbol": 1, "tradingsymbol": 1},
+            {
+                "_id": 0, "filter_symbol": 1, "name": 1, "symbol": 1, "tradingsymbol": 1,
+                "normalized_symbol": 1, "fetch_mode": 1, "dhan_security_id": 1, "dhan_segment": 1,
+            },
         )
     )
 
     for row in rows:
-        candidates = [
-            str(row.get("filter_symbol") or "").strip(),
-            str(row.get("symbol") or "").strip(),
-            str(row.get("tradingsymbol") or "").strip(),
-            str(row.get("name") or "").strip(),
-        ]
-        index_meta = None
-        for candidate in candidates:
-            if not candidate:
-                continue
-            index_meta = _resolve_index_identity({"symbol": candidate, "name": candidate, "tradingsymbol": candidate})
-            if index_meta:
-                break
-        if not index_meta:
+        index_key = str(row.get("symbol") or "").strip().upper()
+        normalized_symbol = str(row.get("normalized_symbol") or row.get("filter_symbol") or "").strip().lower()
+        if not index_key or not normalized_symbol:
             continue
 
-        index_key, normalized_symbol = index_meta
         raw_symbol = (
-            str(row.get("symbol") or "").strip()
-            or str(row.get("tradingsymbol") or "").strip()
+            str(row.get("tradingsymbol") or "").strip()
+            or str(row.get("symbol") or "").strip()
             or str(row.get("filter_symbol") or "").strip()
             or str(row.get("name") or "").strip()
             or index_key
         )
-        fetch_mode = "token" if index_key in KITE_INDEX_TOKENS else "nse"
+        fetch_mode = str(row.get("fetch_mode") or "").strip().lower() or ("token" if index_key in KITE_INDEX_TOKENS else "nse")
         if fetch_mode == "nse":
             inst = _resolve_nse_index_instrument(nse_instrument_map, index_key, raw_symbol, normalized_symbol)
             if inst:
@@ -605,6 +605,8 @@ def _load_scanner_index_master(db, nse_instrument_map: dict[str, dict[str, Any]]
             "normalized_symbol": normalized_symbol,
             "raw_symbol": raw_symbol,
             "fetch_mode": fetch_mode,
+            "dhan_security_id": str(row.get("dhan_security_id") or "").strip(),
+            "dhan_segment": str(row.get("dhan_segment") or "").strip().upper(),
         }
 
     for default_index in DEFAULT_SCANNER_INDEXES:
@@ -616,6 +618,8 @@ def _load_scanner_index_master(db, nse_instrument_map: dict[str, dict[str, Any]]
             "normalized_symbol": str(default_index["normalized_symbol"]),
             "raw_symbol": str(default_index["raw_symbol"]),
             "fetch_mode": str(default_index["fetch_mode"]),
+            "dhan_security_id": "",
+            "dhan_segment": "",
         }
 
     return index_rows
@@ -1099,21 +1103,23 @@ def _build_scanner_daily_dhan_stock_instruments(db) -> tuple[list[int], dict[str
 
 def _build_scanner_daily_dhan_index_instruments(db) -> tuple[dict[str, list[int]], dict[str, dict[str, Any]]]:
     """Dhan equivalent of _build_scanner_daily_index_instruments. Returns
-    ({segment: [security_id, ...]}, {"segment:security_id": meta}) — GOLDBEES is
-    an NSE-listed ETF (segment NSE_EQ), every other index is IDX_I, same split
-    sync_scanner_historical_data already uses for Dhan indices."""
+    ({segment: [security_id, ...]}, {"segment:security_id": meta}) — segment
+    (IDX_I for a true index, NSE_EQ for an equity-listed ETF like GOLDBEES)
+    and security_id both come straight from each row's own dhan_segment /
+    dhan_security_id in scanner_index_stocks, same as sync_scanner_historical_data's
+    Dhan branch — no hardcoded per-symbol dict."""
     index_rows = _load_scanner_index_master(db, {})
     ids_by_segment: dict[str, list[int]] = {}
     meta_map: dict[str, dict[str, Any]] = {}
     skipped_no_id = 0
 
     for kite_key, index_row in index_rows.items():
-        if kite_key == "GOLDBEES":
-            segment, security_id = "NSE_EQ", int(DHAN_GOLDBEES_SECURITY_ID)
-        else:
-            segment = "IDX_I"
-            security_id = int(DHAN_INDEX_SECURITY_IDS.get(kite_key, 0) or 0)
-        if not security_id:
+        segment = str(index_row.get("dhan_segment") or "").strip().upper()
+        try:
+            security_id = int(str(index_row.get("dhan_security_id") or "0").strip() or 0)
+        except (TypeError, ValueError):
+            security_id = 0
+        if not segment or not security_id:
             skipped_no_id += 1
             continue
         ids_by_segment.setdefault(segment, []).append(security_id)
@@ -1135,7 +1141,8 @@ def _fetch_dhan_quotes_in_batches(
     ids_by_segment: dict[str, list[int]],
     *,
     batch_size: int = 500,
-) -> tuple[dict[str, dict[str, Any]], int]:
+    _retry: int = 5,
+) -> tuple[dict[str, dict[str, Any]], int, bool]:
     """Bulk-fetch today's OHLC for every id in ids_by_segment via Dhan's
     /v2/marketfeed/quote — one call covers up to ~500 ids per segment (same cap
     broker_gateway.py's own quote batching uses), so the whole stocks_list +
@@ -1147,12 +1154,24 @@ def _fetch_dhan_quotes_in_batches(
     _transform_scanner_daily_index_quote unchanged — Dhan's quote packet
     already uses the same ohlc/last_price/volume shape Kite's quote() does.
     A security_id Dhan doesn't recognize (stale/wrong DB data) is simply
-    absent from the response — no error, no retry burned on it, unlike the
-    per-symbol historical endpoint's DH-905 retry loop.
+    absent from the response — no retry burned on it.
+
+    A 429 on the whole batch (the shared wait_for_dhan_slot pacing throttles
+    calls but doesn't guarantee staying under Dhan's limit when other
+    processes are also hitting the same account concurrently) now retries
+    with backoff instead of being dropped silently — confirmed by direct
+    testing that the stock batch (fetched first, needs 2 calls for ~750 ids)
+    used to lose the whole snapshot's stock side whenever the account was
+    still cooling down from an earlier 429, while the much smaller index
+    batch (1 call) right after it would succeed once the window cleared —
+    same shape as post_dhan_chart_request's/_dhan_post_with_retry's existing
+    DH-904/905 retry loop for the historical-candle endpoints, applied here
+    too instead of leaving this one Dhan caller as the odd one out.
     """
     quotes: dict[str, dict[str, Any]] = {}
+    hit_rate_limit = False
     if not ids_by_segment:
-        return quotes, 0
+        return quotes, 0, hit_rate_limit
     max_len = max((len(ids) for ids in ids_by_segment.values()), default=0)
     num_batches = (max_len + batch_size - 1) // batch_size if max_len else 0
 
@@ -1165,10 +1184,36 @@ def _fetch_dhan_quotes_in_batches(
         if not req_body:
             continue
         print(f"📦 Dhan quote batch {batch_idx + 1}/{num_batches} segments={list(req_body.keys())}", flush=True)
-        resp = _dhan_quote_post_blocking(req_body, access_token, client_id, timeout=15.0)
+
+        extra_backoff = 0.0
+        resp = None
+        for attempt in range(1, _retry + 1):
+            if extra_backoff:
+                time.sleep(extra_backoff)
+            resp = _dhan_quote_post_blocking(req_body, access_token, client_id, timeout=15.0)
+            status = getattr(resp, "status_code", None)
+            if status == 200:
+                break
+            if status == 429:
+                hit_rate_limit = True
+                extra_backoff = min(8.0, extra_backoff * 2 or 2.0)
+                print(
+                    f"⚠️ Dhan quote batch {batch_idx + 1} got 429 (attempt {attempt}/{_retry}), "
+                    f"backing off {extra_backoff}s",
+                    flush=True,
+                )
+                continue
+            print(f"⚠️ Dhan quote batch {batch_idx + 1} failed status={status}", flush=True)
+            break
+
         if resp is None or resp.status_code != 200:
-            print(f"⚠️ Dhan quote batch {batch_idx + 1} failed status={getattr(resp, 'status_code', None)}", flush=True)
+            print(
+                f"⚠️ Dhan quote batch {batch_idx + 1} gave up after "
+                f"{attempt if resp is not None else 0} attempt(s), status={getattr(resp, 'status_code', None)}",
+                flush=True,
+            )
             continue
+
         raw = resp.json()
         data = raw.get("data") or raw
         for segment in req_body.keys():
@@ -1179,10 +1224,38 @@ def _fetch_dhan_quotes_in_batches(
                 payload["instrument_token"] = str(security_id)
                 quotes[f"{segment}:{security_id}"] = payload
 
-    return quotes, num_batches
+    return quotes, num_batches, hit_rate_limit
+
+
+_SCANNER_SYNC_TELEGRAM_CATEGORY = "scanner"
+
+
+def _notify_scanner_daily_snapshot_telegram(message: str) -> None:
+    """Fire-and-forget Telegram alert for sync_scanner_daily_market_snapshot's
+    outcome — routed to its own 'scanner' bot-config category (admin_chat_id
+    set via shared/manage_telegram_bots.py) rather than the shared 'common'
+    category, so this doesn't also start forwarding every unrelated
+    live-trading admin alert (order errors, risk-monitor errors, ...) that
+    already calls notify_admin(category='common') elsewhere in this app.
+    Never raises — same fire-and-forget contract notify_admin itself has."""
+    try:
+        from features.telegram_notifier import notify_admin
+        notify_admin("scanner_daily_snapshot", message, category=_SCANNER_SYNC_TELEGRAM_CATEGORY)
+    except Exception as exc:
+        print(f"⚠️ Telegram notify_admin failed: {exc}", flush=True)
 
 
 def sync_scanner_daily_market_snapshot() -> dict[str, Any]:
+    try:
+        return _sync_scanner_daily_market_snapshot_impl()
+    except Exception as exc:
+        _notify_scanner_daily_snapshot_telegram(
+            f"FAILED — scanner daily market snapshot did not complete.\nerror={exc}"
+        )
+        raise
+
+
+def _sync_scanner_daily_market_snapshot_impl() -> dict[str, Any]:
     started_at = datetime.now()
     print(f"\n🕒 Starting scanner daily market snapshot — {started_at.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
 
@@ -1203,8 +1276,9 @@ def sync_scanner_daily_market_snapshot() -> dict[str, Any]:
             flush=True,
         )
 
-        stock_quotes, stock_batches = _fetch_dhan_quotes_in_batches(client_id, access_token, {"NSE_EQ": stock_ids})
-        index_quotes, index_batches = _fetch_dhan_quotes_in_batches(client_id, access_token, index_ids_by_segment)
+        stock_quotes, stock_batches, stock_rate_limited = _fetch_dhan_quotes_in_batches(client_id, access_token, {"NSE_EQ": stock_ids})
+        index_quotes, index_batches, index_rate_limited = _fetch_dhan_quotes_in_batches(client_id, access_token, index_ids_by_segment)
+        hit_rate_limit = stock_rate_limited or index_rate_limited
         stock_missing = [key for key in stock_meta_map if key not in stock_quotes]
         index_missing = [key for key in index_meta_map if key not in index_quotes]
         # Both branches converge on these two names below (return dict, missing-quote
@@ -1229,6 +1303,7 @@ def sync_scanner_daily_market_snapshot() -> dict[str, Any]:
 
         stock_quotes, stock_batches, stock_missing = _fetch_kite_quotes_in_batches(kite, stock_instruments, batch_size=500)
         index_quotes, index_batches, index_missing = _fetch_kite_quotes_in_batches(kite, index_instruments, batch_size=500)
+        hit_rate_limit = False  # Kite's quote batching doesn't surface a 429/rate-limit signal the same way
 
     stock_docs = [
         _transform_scanner_daily_stock_quote(instrument, payload, stock_meta_map[instrument])
@@ -1264,6 +1339,32 @@ def sync_scanner_daily_market_snapshot() -> dict[str, Any]:
         print(f"⚠️ Stock missing quote count={len(stock_missing)} details={stock_missing[:20]}", flush=True)
     if index_missing:
         print(f"⚠️ Index missing quote count={len(index_missing)} details={index_missing[:20]}", flush=True)
+
+    missing_stock_symbols = [
+        str((stock_meta_map.get(key) or {}).get("symbol") or key) for key in stock_missing
+    ]
+    missing_index_symbols = [
+        str((index_meta_map.get(key) or {}).get("normalized_symbol") or key) for key in index_missing
+    ]
+    if not missing_stock_symbols and not missing_index_symbols:
+        telegram_message = (
+            f"SUCCESS — scanner daily market snapshot ({started_at:%Y-%m-%d %H:%M})\n"
+            f"stocks: {stock_done}/{len(stock_instruments)} imported\n"
+            f"indexes: {index_done}/{len(index_instruments)} imported\n"
+            f"elapsed={elapsed}s"
+        )
+    else:
+        reason = "RATE LIMIT (Dhan 429) hit during this run" if hit_rate_limit else "not a rate-limit error — check symbol/security_id"
+        shown_symbols = (missing_stock_symbols + missing_index_symbols)[:30]
+        more = len(missing_stock_symbols) + len(missing_index_symbols) - len(shown_symbols)
+        telegram_message = (
+            f"PARTIAL FAILURE — scanner daily market snapshot ({started_at:%Y-%m-%d %H:%M})\n"
+            f"stocks: {stock_done}/{len(stock_instruments)} imported ({len(missing_stock_symbols)} missing)\n"
+            f"indexes: {index_done}/{len(index_instruments)} imported ({len(missing_index_symbols)} missing)\n"
+            f"reason: {reason}\n"
+            f"missing: {', '.join(shown_symbols)}" + (f" (+{more} more)" if more > 0 else "")
+        )
+    _notify_scanner_daily_snapshot_telegram(telegram_message)
 
     return {
         "status": "success",
@@ -1808,15 +1909,13 @@ def sync_scanner_historical_data(
                 continue
 
             if broker == "dhan":
-                is_dhan_index = kite_key != "GOLDBEES"
-                if not is_dhan_index:
-                    dhan_segment, dhan_instrument, dhan_security_id = "NSE_EQ", "EQUITY", DHAN_GOLDBEES_SECURITY_ID
-                else:
-                    dhan_security_id = str(DHAN_INDEX_SECURITY_IDS.get(kite_key, 0) or "")
-                    dhan_segment, dhan_instrument = "IDX_I", "INDEX"
-                if not dhan_security_id or dhan_security_id == "0":
+                dhan_security_id = str(index_row.get("dhan_security_id") or "").strip()
+                dhan_segment = str(index_row.get("dhan_segment") or "").strip().upper()
+                is_dhan_index = dhan_segment == "IDX_I"
+                dhan_instrument = "INDEX" if is_dhan_index else "EQUITY"
+                if not dhan_security_id or not dhan_segment:
                     skipped.append({"symbol": kite_key, "reason": "missing_dhan_index_security_id"})
-                    progress_print(f"   ⚠️ Skipped: no Dhan security_id for index {kite_key}")
+                    progress_print(f"   ⚠️ Skipped: no dhan_security_id/dhan_segment in scanner_index_stocks for {kite_key}")
                     continue
                 all_candles = []
                 current_from = fetch_start_base
@@ -5073,6 +5172,409 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         "monthly_closed_json": monthly_closed_json,
         "regime_events": regime_events or [],
         "stoploss_events": stoploss_events or [],
+    }
+
+
+def _bees_ratio_rebalance_dates(
+    trading_dates: pd.DatetimeIndex,
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+    rebalance_frequency: str,
+    rebalance_day_or_week: int,
+    alternative_rebalance_day: str,
+) -> list[pd.Timestamp]:
+    """Rebalance-cycle target dates for the bees-ratio strategy, resolved
+    against the real trading-day series two ways:
+      - "next_day": snap forward to the next available trading day — same
+        forward-only behavior as backtest_engine.generate_rebalance_dates
+        (backtest_engine.py:452), which this mirrors for monthly/weekly/
+        bi-weekly/bi-monthly.
+      - "current_day": keep a cycle only if its target date is itself
+        exactly a trading day; otherwise that cycle is dropped, not
+        substituted — per explicit user confirmation this option means
+        "exact date only," unlike generate_rebalance_dates' forward-snap.
+    """
+    freq = str(rebalance_frequency or "monthly").strip().lower()
+    day_or_week = int(rebalance_day_or_week)
+    weekday_map = {1: "MON", 2: "TUE", 3: "WED", 4: "THU", 5: "FRI"}
+    weekday_code = weekday_map.get(day_or_week, "MON")
+
+    targets: list[pd.Timestamp] = []
+    if freq == "monthly":
+        for m in pd.date_range(start_date, end_date, freq="MS"):
+            targets.append(m + pd.DateOffset(days=day_or_week - 1))
+    elif freq == "weekly":
+        targets.extend(pd.date_range(start_date, end_date, freq=f"W-{weekday_code}"))
+    elif freq == "bi-weekly":
+        targets.extend(pd.date_range(start_date, end_date, freq=f"W-{weekday_code}")[::2])
+    elif freq == "bi-monthly":
+        for m in pd.date_range(start_date, end_date, freq="MS"):
+            targets.append(m + pd.Timedelta(days=7) + pd.DateOffset(days=day_or_week - 1))
+    else:
+        return _bees_ratio_rebalance_dates(
+            trading_dates, start_date, end_date, "monthly", rebalance_day_or_week, alternative_rebalance_day
+        )
+
+    dates: list[pd.Timestamp] = []
+    for target in targets:
+        if target < start_date or target > end_date:
+            continue
+        if alternative_rebalance_day == "current_day":
+            if target in trading_dates:
+                dates.append(target)
+        else:
+            candidates = trading_dates[trading_dates >= target]
+            if len(candidates):
+                cand = candidates.min()
+                if cand <= end_date:
+                    dates.append(cand)
+
+    return sorted(set(dates))
+
+
+def run_bees_ratio_backtest(payload: dict[str, Any]) -> dict[str, Any]:
+    """Two-asset ratio-rotation backtest for the /scanner/bees-ratio page:
+    on each scheduled rebalance date, hold `target_index` when
+    close(index)/close(target_index) is below `ratio`, hold `index` when
+    it's above, and do nothing when the desired side is already held (a
+    trade only happens when the ratio crosses the threshold and flips the
+    desired side) — rules confirmed directly with the user. Response shape
+    (metrics / equity_curve_json / trade_history) mirrors run_scanner_backtest's
+    (service.py:5000) so the frontend can render it with the same patterns,
+    even though this is a dedicated, much simpler engine — nothing like a
+    2-asset ratio rotation exists in ultra_backtest_v2_fastest_fixed_v3
+    (backtest_engine.py), which is a multi-stock ranked-portfolio strategy.
+    """
+    from scanner.backtest_engine import load_index_daily
+
+    index_symbol = str(payload.get("index") or "").strip().lower()
+    target_symbol = str(payload.get("target_index") or "").strip().lower()
+    if not index_symbol or not target_symbol:
+        raise ValueError("index and target_index are required.")
+    if index_symbol == target_symbol:
+        raise ValueError("index and target_index must be different.")
+
+    try:
+        threshold = float(payload.get("ratio"))
+    except (TypeError, ValueError):
+        raise ValueError("ratio must be a number.")
+
+    capital = float(payload.get("starting_capital", 1_000_000))
+    if capital <= 0:
+        raise ValueError("starting_capital must be greater than 0.")
+
+    rebalance_frequency = str(payload.get("rebalance_frequency") or "monthly")
+    rebalance_day = int(payload.get("rebalance_date") or 1)
+    alternative_rebalance_day = str(payload.get("alternative_rebalance_day") or "next_day").strip().lower()
+
+    start_date_str = payload.get("start_date")
+    end_date_str = payload.get("end_date")
+    start_dt = datetime.strptime(str(start_date_str), "%Y-%m-%d")
+    end_dt = datetime.strptime(str(end_date_str), "%Y-%m-%d")
+    if start_dt > end_dt:
+        raise ValueError("start_date cannot be after end_date.")
+
+    df_index = load_index_daily(index_symbol, start_dt, end_dt)
+    df_target = load_index_daily(target_symbol, start_dt, end_dt)
+    if df_index.empty:
+        raise ValueError(f"No price history found for index={index_symbol} in this date range.")
+    if df_target.empty:
+        raise ValueError(f"No price history found for target_index={target_symbol} in this date range.")
+
+    # Full daily series = union of both symbols' trading days, forward-filled
+    # so a day only one side traded on still has a usable price for both —
+    # needed for the daily mark-to-market equity curve, not just rebalance days.
+    all_dates = df_index.index.union(df_target.index).sort_values()
+    index_close = df_index["i_close_price"].reindex(all_dates).ffill()
+    target_close = df_target["i_close_price"].reindex(all_dates).ffill()
+
+    valid_mask = index_close.notna() & target_close.notna()
+    all_dates = all_dates[valid_mask]
+    index_close = index_close[valid_mask]
+    target_close = target_close[valid_mask]
+    if len(all_dates) == 0:
+        raise ValueError("No overlapping trading history for index and target_index in this date range.")
+
+    rebalance_dates = _bees_ratio_rebalance_dates(
+        all_dates, pd.Timestamp(start_dt), pd.Timestamp(end_dt),
+        rebalance_frequency, rebalance_day, alternative_rebalance_day,
+    )
+    rebalance_set = set(rebalance_dates)
+    price_by_symbol = {index_symbol: index_close, target_symbol: target_close}
+
+    cash = capital
+    qty = 0.0
+    current_holding: str | None = None
+    trade_history: list[dict[str, Any]] = []
+    # One row per rebalance date actually checked (whether or not it resulted
+    # in a switch) — index_price/target_price/ratio here are exactly
+    # index_price / target_price, the same values the switch decision above
+    # uses, so this is a direct audit trail for verifying the ratio math.
+    ratio_checks: list[dict[str, Any]] = []
+    total_switches = 0
+
+    for d in all_dates:
+        if d not in rebalance_set:
+            continue
+        date_str = d.strftime("%Y-%m-%d")
+        index_price_today = float(index_close.loc[d])
+        target_price_today = float(target_close.loc[d])
+        if target_price_today <= 0:
+            continue
+        ratio_value = index_price_today / target_price_today
+
+        if ratio_value < threshold:
+            desired: str | None = target_symbol
+        elif ratio_value > threshold:
+            desired = index_symbol
+        else:
+            desired = current_holding  # exactly on threshold -> no action
+
+        action = "NO_ACTION"
+        if desired is not None and desired != current_holding:
+            action = f"SWITCH_TO_{desired.upper()}"
+
+        ratio_checks.append({
+            "date": date_str,
+            "index_symbol": index_symbol,
+            "index_price": round(index_price_today, 4),
+            "target_symbol": target_symbol,
+            "target_price": round(target_price_today, 4),
+            "ratio": round(ratio_value, 6),
+            "threshold": threshold,
+            "holding_before": current_holding or "cash",
+            "action": action,
+        })
+
+        if desired is None or desired == current_holding:
+            continue
+
+        if current_holding is not None:
+            sell_price = float(price_by_symbol[current_holding].loc[d])
+            cash += qty * sell_price
+            trade_history.append({
+                "date": date_str, "action": "SELL", "symbol": current_holding,
+                "price": round(sell_price, 2), "qty": round(qty, 4),
+                "cash_after": round(cash, 2), "portfolio_value_after": round(cash, 2),
+            })
+            qty = 0.0
+            current_holding = None
+
+        buy_price = float(price_by_symbol[desired].loc[d])
+        if buy_price > 0:
+            qty = cash / buy_price
+            cash -= qty * buy_price
+            current_holding = desired
+            total_switches += 1
+            trade_history.append({
+                "date": date_str, "action": "BUY", "symbol": desired,
+                "price": round(buy_price, 2), "qty": round(qty, 4),
+                "cash_after": round(cash, 2), "portfolio_value_after": round(cash + qty * buy_price, 2),
+            })
+
+    # Daily mark-to-market equity curve (portfolio) + buy-and-hold-`index`
+    # benchmark (index), both scaled to the same starting capital — same
+    # {date, portfolio, index} shape ScannerBacktest.tsx's createEquityChart
+    # (ScannerBacktest.tsx:643) already expects.
+    index_start_price = float(index_close.iloc[0])
+    equity_curve_json: list[dict[str, Any]] = []
+    portfolio_values: list[float] = []
+    running_cash = capital
+    running_qty = 0.0
+    running_holding: str | None = None
+    trade_iter = iter(trade_history)
+    next_trade = next(trade_iter, None)
+
+    for d in all_dates:
+        date_str = d.strftime("%Y-%m-%d")
+        while next_trade is not None and next_trade["date"] == date_str:
+            if next_trade["action"] == "SELL":
+                running_cash = next_trade["cash_after"]
+                running_qty = 0.0
+                running_holding = None
+            else:
+                running_qty = next_trade["qty"]
+                running_cash = next_trade["cash_after"]
+                running_holding = next_trade["symbol"]
+            next_trade = next(trade_iter, None)
+
+        if running_holding is None:
+            portfolio_value = running_cash
+        else:
+            portfolio_value = running_cash + running_qty * float(price_by_symbol[running_holding].loc[d])
+
+        portfolio_values.append(portfolio_value)
+        benchmark_value = float(index_close.loc[d]) / index_start_price * capital
+        equity_curve_json.append({
+            "date": date_str,
+            "portfolio": round(portfolio_value, 2),
+            "index": round(benchmark_value, 2),
+        })
+
+    final_capital = portfolio_values[-1] if portfolio_values else capital
+    total_return = (final_capital - capital) / capital * 100.0 if capital else 0.0
+
+    portfolio_series = pd.Series(portfolio_values, index=pd.to_datetime(all_dates))
+    years = max((portfolio_series.index[-1] - portfolio_series.index[0]).days / 365.25, 1e-9)
+    cagr = ((final_capital / capital) ** (1.0 / years) - 1.0) * 100.0 if capital > 0 and final_capital > 0 else 0.0
+
+    # Drawdown stats — same peak/bottom/recovery methodology run_scanner_backtest's
+    # engine uses (backtest_engine.py:1587-1631), reapplied to our own portfolio series.
+    rolling_max = portfolio_series.cummax()
+    drawdown_pct_series = (portfolio_series - rolling_max) / rolling_max * 100.0
+    max_drawdown = abs(float(drawdown_pct_series.min())) if len(drawdown_pct_series) else 0.0
+
+    dd_start_date = dd_bottom_date = dd_recovery_date = None
+    dd_duration_days = 0
+    dd_start_portfolio = dd_bottom_portfolio = dd_drop_amount = dd_drop_percent = None
+    daily_drawdown_json: list[dict[str, Any]] = []
+
+    if len(portfolio_series):
+        dd_end = drawdown_pct_series.idxmin()
+        at_peak = portfolio_series.loc[:dd_end] == rolling_max.loc[:dd_end]
+        dd_start_candidates = portfolio_series.loc[:dd_end][at_peak]
+        dd_start = dd_start_candidates.index[-1] if len(dd_start_candidates) else portfolio_series.index[0]
+
+        start_value = float(portfolio_series.loc[dd_start])
+        bottom_value = float(portfolio_series.loc[dd_end])
+        drop_amount = start_value - bottom_value
+        drop_percent = (drop_amount / start_value * 100.0) if start_value else 0.0
+
+        after_dd = portfolio_series.loc[dd_end:]
+        recovered = after_dd[after_dd >= start_value]
+        recovery_ts = recovered.index[0] if len(recovered) else None
+        duration_days = (
+            (recovery_ts - dd_start).days if recovery_ts is not None else (portfolio_series.index[-1] - dd_start).days
+        )
+
+        dd_start_date = dd_start.strftime("%Y-%m-%d")
+        dd_bottom_date = dd_end.strftime("%Y-%m-%d")
+        dd_recovery_date = recovery_ts.strftime("%Y-%m-%d") if recovery_ts is not None else None
+        dd_duration_days = int(duration_days)
+        dd_start_portfolio = round(start_value, 2)
+        dd_bottom_portfolio = round(bottom_value, 2)
+        dd_drop_amount = round(drop_amount, 2)
+        dd_drop_percent = round(drop_percent, 2)
+
+        daily_drawdown_json = [
+            {
+                "date": ts.strftime("%Y-%m-%d"),
+                "portfolio_value": round(float(portfolio_series.loc[ts]), 2),
+                "peak_value": round(float(rolling_max.loc[ts]), 2),
+                "drawdown_rupee": round(float(portfolio_series.loc[ts] - rolling_max.loc[ts]), 2),
+                "drawdown_pct": round(float(drawdown_pct_series.loc[ts]), 4),
+            }
+            for ts in portfolio_series.index
+        ]
+
+    # Closed (round-trip) trades — every SELL in trade_history always closes the
+    # position opened by the immediately preceding BUY (we always fully exit
+    # before entering the other side, so there's never an overlapping/ambiguous
+    # pairing) — same FIFO-closed-trade concept run_scanner_backtest's engine
+    # uses (backtest_engine.py:1270 _closed_trades_fifo), just trivial here
+    # since it's always exactly one open lot at a time.
+    closed_trades: list[dict[str, Any]] = []
+    pending_buy: dict[str, Any] | None = None
+    for trade in trade_history:
+        if trade["action"] == "BUY":
+            pending_buy = trade
+        elif trade["action"] == "SELL" and pending_buy is not None:
+            buy_date = datetime.strptime(pending_buy["date"], "%Y-%m-%d")
+            sell_date = datetime.strptime(trade["date"], "%Y-%m-%d")
+            buy_price = pending_buy["price"]
+            sell_price = trade["price"]
+            roi = (sell_price - buy_price) / buy_price * 100.0 if buy_price else 0.0
+            closed_trades.append({
+                "symbol": pending_buy["symbol"],
+                "buy_date": buy_date,
+                "sell_date": sell_date,
+                "buy_price": buy_price,
+                "sell_price": sell_price,
+                "roi": roi,
+                "holding_days": (sell_date - buy_date).days,
+            })
+            pending_buy = None
+
+    total_trades = len(closed_trades)
+    wins = [t for t in closed_trades if t["roi"] > 0]
+    losses = [t for t in closed_trades if t["roi"] < 0]
+    win_rate = (len(wins) / total_trades * 100.0) if total_trades else 0.0
+    avg_win = (sum(t["roi"] for t in wins) / len(wins)) if wins else 0.0
+    avg_loss = (sum(t["roi"] for t in losses) / len(losses)) if losses else 0.0
+    biggest_winner = max(wins, key=lambda t: t["roi"]) if wins else None
+    biggest_loser = min(losses, key=lambda t: t["roi"]) if losses else None
+    # Same expectancy-style formula run_scanner_backtest's engine uses
+    # (backtest_engine.py:1419-1424) — not a plain avg_win/avg_loss ratio.
+    risk_reward = (
+        (avg_win * (win_rate / 100.0)) / (abs(avg_loss) * (1 - win_rate / 100.0))
+        if losses and 0 < win_rate < 100
+        else None
+    )
+    years_bt = max((end_dt - start_dt).days / 365.0, 1e-9)
+    avg_trades_per_year = total_trades / years_bt
+
+    metrics: dict[str, Any] = {
+        "invested_capital": round(capital, 2),
+        "final_capital": round(final_capital, 2),
+        "total_return": round(total_return, 2),
+        "gagr": round(cagr, 2),
+        "max_drawdown": round(max_drawdown, 2),
+        "total_trades": total_trades,
+        "no_of_winners": len(wins),
+        "no_of_losers": len(losses),
+        "win_rate_percent": round(win_rate, 3),
+        "avg_winners_roi_percent": round(avg_win, 3),
+        "avg_losers_roi_percent": round(avg_loss, 3),
+        "biggest_winner_roi_percent": round(biggest_winner["roi"], 3) if biggest_winner else 0.0,
+        "biggest_winner_stock": biggest_winner["symbol"] if biggest_winner else None,
+        "biggest_winner_holding_days": biggest_winner["holding_days"] if biggest_winner else 0,
+        "biggest_winner_holding_start_date": biggest_winner["buy_date"].strftime("%Y-%m-%d") if biggest_winner else None,
+        "biggest_winner_holding_end_date": biggest_winner["sell_date"].strftime("%Y-%m-%d") if biggest_winner else None,
+        "biggest_winner_holding_buy_price": round(biggest_winner["buy_price"], 2) if biggest_winner else None,
+        "biggest_winner_holding_sell_price": round(biggest_winner["sell_price"], 2) if biggest_winner else None,
+        "biggest_loser_roi_percent": round(biggest_loser["roi"], 3) if biggest_loser else 0.0,
+        "biggest_loser_stock": biggest_loser["symbol"] if biggest_loser else None,
+        "biggest_loser_holding_days": biggest_loser["holding_days"] if biggest_loser else 0,
+        "biggest_loser_holding_start_date": biggest_loser["buy_date"].strftime("%Y-%m-%d") if biggest_loser else None,
+        "biggest_loser_holding_end_date": biggest_loser["sell_date"].strftime("%Y-%m-%d") if biggest_loser else None,
+        "biggest_loser_holding_buy_price": round(biggest_loser["buy_price"], 2) if biggest_loser else None,
+        "biggest_loser_holding_sell_price": round(biggest_loser["sell_price"], 2) if biggest_loser else None,
+        "risk_reward": round(risk_reward, 3) if risk_reward is not None else None,
+        "avg_trades_per_year": round(avg_trades_per_year, 2),
+        "drawdown_start_date": dd_start_date,
+        "drawdown_bottom_date": dd_bottom_date,
+        "drawdown_recovery_date": dd_recovery_date,
+        "drawdown_duration_days": dd_duration_days,
+        "drawdown_start_portfolio": dd_start_portfolio,
+        "drawdown_bottom_portfolio": dd_bottom_portfolio,
+        "drawdown_drop_amount": dd_drop_amount,
+        "drawdown_drop_percent": dd_drop_percent,
+        "total_switches": total_switches,
+        "final_holding": running_holding or "cash",
+    }
+
+    closed_trades_json = [
+        {
+            "symbol": t["symbol"],
+            "buy_date": t["buy_date"].strftime("%Y-%m-%d"),
+            "sell_date": t["sell_date"].strftime("%Y-%m-%d"),
+            "buy_price": round(t["buy_price"], 2),
+            "sell_price": round(t["sell_price"], 2),
+            "roi": round(t["roi"], 3),
+            "holding_days": t["holding_days"],
+        }
+        for t in closed_trades
+    ]
+
+    return {
+        "status": "success",
+        "metrics": metrics,
+        "equity_curve_json": equity_curve_json,
+        "daily_drawdown_json": daily_drawdown_json,
+        "trade_history": trade_history,
+        "closed_trades_json": closed_trades_json,
+        "rebalance_dates": [d.strftime("%Y-%m-%d") for d in rebalance_dates],
+        "ratio_checks": ratio_checks,
     }
 
 
