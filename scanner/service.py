@@ -4092,37 +4092,35 @@ def generate_stock_scores(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def get_portfolio_summary(portfolio_master_id: str = "") -> list[dict[str, Any]]:
-    cache_key = str(portfolio_master_id or "").strip()
-    now = time.monotonic()
-    cached = _portfolio_summary_cache.get(cache_key)
-    if cached is not None and now < cached[0]:
-        return cached[1]
-
+def _load_portfolio_docs(
+    portfolio_filter: dict[str, Any],
+    *,
+    skip: int = 0,
+    limit: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
     db = MongoData()._db
-    portfolio_filter: dict[str, Any] = {}
-    if cache_key:
-        portfolio_filter["portfolio_id"] = cache_key
-    portfolios = list(
-        db[PORTFOLIO_COLLECTION]
-        .find(
-            portfolio_filter,
-            {
-                "_id": 1,
-                "strategy_name": 1,
-                "name": 1,
-                "portfolio_id": 1,
-                "portfolio_name": 1,
-                "description": 1,
-                "combained_portfilio": 1,
-                "is_live": 1,
-                "created_at": 1,
-            },
-        )
-        .sort("created_at", -1)
-    )
+    total = db[PORTFOLIO_COLLECTION].count_documents(portfolio_filter)
+    cursor = db[PORTFOLIO_COLLECTION].find(
+        portfolio_filter,
+        {
+            "_id": 1,
+            "strategy_name": 1,
+            "name": 1,
+            "portfolio_id": 1,
+            "portfolio_name": 1,
+            "description": 1,
+            "combained_portfilio": 1,
+            "is_live": 1,
+            "created_at": 1,
+        },
+    ).sort("created_at", -1)
+    if skip:
+        cursor = cursor.skip(skip)
+    if limit:
+        cursor = cursor.limit(limit)
+    portfolios = list(cursor)
     if not portfolios:
-        return []
+        return [], total
 
     portfolio_master_ids = {
         _as_object_id(item.get("portfolio_id"))
@@ -4149,6 +4147,14 @@ def get_portfolio_summary(portfolio_master_id: str = "") -> list[dict[str, Any]]
             or ""
         ).strip()
 
+    return portfolios, total
+
+
+def _snapshots_for_portfolios(portfolios: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not portfolios:
+        return []
+
+    db = MongoData()._db
     portfolio_ids = [item.get("_id") for item in portfolios if item.get("_id") is not None]
     investments = list(
         db[INVESTMENT_COLLECTION].find(
@@ -4205,8 +4211,32 @@ def get_portfolio_summary(portfolio_master_id: str = "") -> list[dict[str, Any]]
                 prefetched_close_map=prefetched_close_map,
             )
         )
-    _portfolio_summary_cache[cache_key] = (now + PORTFOLIO_SUMMARY_CACHE_TTL_SECONDS, snapshots)
     return snapshots
+
+
+def get_portfolio_summary_page(
+    portfolio_master_id: str = "",
+    skip: int = 0,
+    limit: int = 15,
+) -> dict[str, Any]:
+    """Fast, un-cached page of portfolio snapshots - only fetches investments/quotes
+    for the requested page so the list can render immediately instead of waiting on
+    every portfolio in the system."""
+    normalized_id = str(portfolio_master_id or "").strip()
+    portfolio_filter: dict[str, Any] = {}
+    if normalized_id:
+        portfolio_filter["portfolio_id"] = normalized_id
+
+    safe_skip = max(0, int(skip or 0))
+    safe_limit = max(1, min(200, int(limit or 15)))
+
+    portfolios, total = _load_portfolio_docs(portfolio_filter, skip=safe_skip, limit=safe_limit)
+    items = _snapshots_for_portfolios(portfolios)
+    return {
+        "items": items,
+        "total": total,
+        "has_more": (safe_skip + len(portfolios)) < total,
+    }
 
 
 def get_portfolio_detail(strategy_id: str) -> dict[str, Any]:
@@ -4240,6 +4270,297 @@ def get_combained_portfolio_detail(strategy_id: str) -> dict[str, Any]:
         raise ValueError("No investments found for this portfolio.")
 
     return _build_combained_portfolio_snapshot(portfolio_doc, investments)
+
+
+def _parse_trend_date(value: Any) -> "pd.Timestamp | None":
+    if value in (None, ""):
+        return None
+    try:
+        ts = pd.Timestamp(value)
+        if pd.isna(ts):
+            return None
+        return ts.normalize()
+    except Exception:
+        return None
+
+
+def _extract_portfolio_trend_legs(investments: list[dict[str, Any]], combined: bool) -> list[dict[str, Any]]:
+    """Break each investment into one or more (symbol, qty, entry, exit) legs
+    so combined portfolios' independently-exited primary/secondary tranches
+    are tracked separately for the trend chart."""
+    legs: list[dict[str, Any]] = []
+    for item in investments:
+        symbol = str(item.get("symbol") or "").strip().upper()
+        entry_date = _parse_trend_date(item.get("entry_date"))
+        entry_price = _safe_float(item.get("entry_price"))
+        if not symbol or entry_date is None or entry_price <= 0:
+            continue
+        base_qty = int(_safe_float(item.get("position_qty") or item.get("qty") or item.get("quantity"), 0))
+        if base_qty <= 0:
+            continue
+
+        if combined:
+            primary_qty = int(_safe_float(item.get("primary_investment_qty"), 0))
+            secondary_qty = int(_safe_float(item.get("secondary_investment_qty"), 0))
+            if primary_qty <= 0 and secondary_qty <= 0:
+                primary_qty = base_qty
+            if primary_qty > 0:
+                legs.append(
+                    {
+                        "symbol": symbol,
+                        "qty": primary_qty,
+                        "entry_date": entry_date,
+                        "entry_price": entry_price,
+                        "exit_date": _parse_trend_date(item.get("primary_exit_date")),
+                        "exit_price": _safe_float(item.get("primary_exit_price")) or None,
+                    }
+                )
+            if secondary_qty > 0:
+                legs.append(
+                    {
+                        "symbol": symbol,
+                        "qty": secondary_qty,
+                        "entry_date": entry_date,
+                        "entry_price": entry_price,
+                        "exit_date": _parse_trend_date(item.get("secondary_exit_date")),
+                        "exit_price": _safe_float(item.get("secondary_exit_price")) or None,
+                    }
+                )
+        else:
+            position_status = int(item.get("position_status", 1) or 1)
+            exit_date = _parse_trend_date(item.get("exit_date") or item.get("primary_exit_date"))
+            exit_price = _safe_float(item.get("exit_price")) or None
+            if position_status != 2:
+                exit_date = None
+                exit_price = None
+            legs.append(
+                {
+                    "symbol": symbol,
+                    "qty": base_qty,
+                    "entry_date": entry_date,
+                    "entry_price": entry_price,
+                    "exit_date": exit_date,
+                    "exit_price": exit_price,
+                }
+            )
+    return legs
+
+
+def get_portfolio_trend(strategy_id: str) -> dict[str, Any]:
+    """Daily cumulative portfolio P&L built from actual position entry/exit
+    dates against scanner_stock_historical_data closes (via parquet_store) -
+    closed legs are marked-to-market from entry date to exit date, open legs
+    from entry date up to the latest available trading date."""
+    import parquet_store
+
+    object_id = _as_object_id(strategy_id)
+    db = MongoData()._db
+    portfolio_doc = db[PORTFOLIO_COLLECTION].find_one({"_id": object_id})
+    if not portfolio_doc:
+        raise ValueError("Portfolio not found.")
+
+    investments = list(db[INVESTMENT_COLLECTION].find({"strategy_id": object_id}))
+    if not investments:
+        raise ValueError("No investments found for this portfolio.")
+
+    combined = bool(portfolio_doc.get("combained_portfilio"))
+    legs = _extract_portfolio_trend_legs(investments, combined)
+    if not legs:
+        raise ValueError("No entry data available to build a trend chart.")
+
+    symbols = sorted({leg["symbol"] for leg in legs})
+    start_date = min(leg["entry_date"] for leg in legs)
+    end_date = pd.Timestamp.now().normalize()
+
+    index_df = parquet_store.load_index_daily("nifty_500", start_date, end_date)
+    if index_df.empty:
+        raise ValueError("No index history available to build the trend chart.")
+
+    # scanner_index_historical_data / scanner_stock_historical_data can have
+    # sync gaps - whole trading days missing, not just missing values within a
+    # day. Using only the rows that happen to exist would let a gap's price
+    # movement vanish silently from whichever month straddles it (e.g. a
+    # 2-week outage's real loss attributed to neither month). Reindexing onto
+    # a full business-day calendar and forward-filling instead holds the last
+    # known value flat through the gap and lands the move on the day data
+    # resumes, so month-by-month and total returns stay reconcilable.
+    master_dates = pd.bdate_range(start_date, end_date)
+    index_closes = index_df["i_close_price"].reindex(master_dates).ffill().bfill().to_numpy(dtype=float)
+
+    stock_df = parquet_store.load_stocks_bulk(symbols, start_date, end_date)
+    close_pivot = pd.DataFrame(index=master_dates, columns=symbols, dtype=float)
+    if not stock_df.empty:
+        pivoted = stock_df.pivot_table(index=stock_df.index, columns="h_symbol", values="ch_closing_price", aggfunc="last")
+        pivoted = pivoted.reindex(master_dates).ffill()
+        for symbol in symbols:
+            if symbol in pivoted.columns:
+                close_pivot[symbol] = pivoted[symbol]
+
+    # scanner_stock_historical_data typically lags a few trading days behind
+    # today's date. Overwrite today's (ffilled/stale) price with a live quote
+    # for open legs so they're marked "up to the current date" (matching the
+    # live total-return figure shown elsewhere on the portfolio page) instead
+    # of freezing at the last sync. Closed legs stay pinned to their exit
+    # price regardless, via the frozen_mask logic below.
+    still_open_symbols = {leg["symbol"] for leg in legs if leg["exit_date"] is None}
+    if end_date in close_pivot.index and still_open_symbols:
+        try:
+            ltp_map, _ = _build_live_price_map(investments, allow_history_fallback=True)
+            for symbol in still_open_symbols:
+                live_price = _safe_float(ltp_map.get(symbol))
+                if live_price > 0:
+                    close_pivot.loc[end_date, symbol] = live_price
+        except Exception:
+            pass
+
+    n = len(master_dates)
+    portfolio_value = np.zeros(n)
+    capital_committed = np.zeros(n)
+
+    for leg in legs:
+        active_mask = master_dates >= leg["entry_date"]
+        if not active_mask.any():
+            continue
+
+        prices = close_pivot[leg["symbol"]].to_numpy(dtype=float)
+        prices = np.where(np.isnan(prices), leg["entry_price"], prices)
+
+        exit_date = leg["exit_date"]
+        if exit_date is not None:
+            exit_price = leg["exit_price"] if leg["exit_price"] else leg["entry_price"]
+            frozen_mask = master_dates >= exit_date
+            prices = np.where(frozen_mask, exit_price, prices)
+
+        portfolio_value += np.where(active_mask, leg["qty"] * prices, 0.0)
+        capital_committed += np.where(active_mask, leg["qty"] * leg["entry_price"], 0.0)
+
+    cumulative_pnl = portfolio_value - capital_committed
+
+    first_active_idx = int(np.argmax(capital_committed > 0)) if np.any(capital_committed > 0) else 0
+    equity_curve = [
+        {
+            "date": master_dates[i].strftime("%Y-%m-%d"),
+            "portfolio": round(float(portfolio_value[i]), 2),
+            "index": round(float(index_closes[i]), 2),
+            "cumulative_pnl": round(float(cumulative_pnl[i]), 2),
+        }
+        for i in range(first_active_idx, n)
+    ]
+
+    # cumulative_pnl is correct as a leg-level P&L series, but portfolio_value/
+    # capital_committed double-count capital that gets recycled across
+    # rebalances (an exit's proceeds funding a same-day new buy look like
+    # fresh capital instead of a swap). invested/current capital and every
+    # downstream ratio (return%, CAGR, drawdown, monthly ROI) must be pinned
+    # to the portfolio's one real fixed capital pool, not that inflated sum.
+    declared_capital = _safe_float(portfolio_doc.get("starting_capital"))
+    starting_capital = declared_capital if declared_capital > 0 else (float(capital_committed[first_active_idx]) if n else 0.0)
+    invested_capital = starting_capital
+    current_capital = starting_capital + (float(cumulative_pnl[-1]) if n else 0.0)
+    total_return_percent = ((current_capital / invested_capital) - 1) * 100.0 if invested_capital else 0.0
+
+    trimmed_dates = master_dates[first_active_idx:]
+    trimmed_pnl = cumulative_pnl[first_active_idx:]
+    true_equity = starting_capital + trimmed_pnl
+    span_years = max(1e-9, (trimmed_dates[-1] - trimmed_dates[0]).days / 365.0) if len(trimmed_dates) else 1e-9
+    cagr_percent = (
+        ((current_capital / invested_capital) ** (1 / span_years) - 1) * 100.0
+        if invested_capital > 0 and current_capital > 0
+        else 0.0
+    )
+
+    equity_series = pd.Series(true_equity, index=trimmed_dates)
+    rolling_max = equity_series.cummax().replace(0, np.nan)
+    drawdown_pct = (equity_series - rolling_max) / rolling_max * 100.0
+    max_drawdown_percent = float(abs(drawdown_pct.min())) if drawdown_pct.notna().any() else 0.0
+    max_drawdown_date = drawdown_pct.idxmin().strftime("%Y-%m-%d") if drawdown_pct.notna().any() else None
+
+    # Chain each month's Start_Value to the previous month's End_Value rather
+    # than independently reading that month's own first business day. Reading
+    # them independently drops the price move between the last trading day of
+    # one month and the first of the next (e.g. a weekend) from every month's
+    # percentage, so the monthly figures never telescope back to the true
+    # total return. Chaining makes the product of (1 + monthly_roi) exactly
+    # equal current_capital / invested_capital.
+    monthly_grouped = equity_series.resample("M").agg(["last"])
+    monthly_breakup = []
+    prev_end_value = starting_capital
+    for idx, row in monthly_grouped.iterrows():
+        if pd.isna(row["last"]):
+            continue
+        start_val = prev_end_value
+        end_val = float(row["last"])
+        monthly_breakup.append(
+            {
+                "month": idx.strftime("%Y-%m"),
+                "Monthly_ROI_Pct": round(((end_val / start_val) - 1) * 100.0, 3) if start_val else 0.0,
+                "Start_Value": round(start_val, 2),
+                "End_Value": round(end_val, 2),
+            }
+        )
+        prev_end_value = end_val
+
+    for leg in legs:
+        if leg["exit_date"] is None:
+            continue
+        leg["roi_percent"] = ((leg["exit_price"] - leg["entry_price"]) / leg["entry_price"] * 100.0) if leg["entry_price"] else 0.0
+        leg["pnl"] = (leg["exit_price"] - leg["entry_price"]) * leg["qty"]
+        leg["holding_days"] = (leg["exit_date"] - leg["entry_date"]).days
+
+    closed_legs = [leg for leg in legs if leg["exit_date"] is not None]
+    wins = [leg for leg in closed_legs if leg["roi_percent"] > 0]
+    losses = [leg for leg in closed_legs if leg["roi_percent"] < 0]
+    total_trades = len(closed_legs)
+    win_rate_percent = (len(wins) / total_trades * 100.0) if total_trades else 0.0
+    avg_winners_roi_percent = (sum(leg["roi_percent"] for leg in wins) / len(wins)) if wins else 0.0
+    avg_losers_roi_percent = (sum(leg["roi_percent"] for leg in losses) / len(losses)) if losses else 0.0
+    biggest_winner = max(wins, key=lambda leg: leg["roi_percent"]) if wins else None
+    biggest_loser = min(losses, key=lambda leg: leg["roi_percent"]) if losses else None
+    risk_reward = (
+        (avg_winners_roi_percent * (win_rate_percent / 100.0)) / (abs(avg_losers_roi_percent) * (1 - win_rate_percent / 100.0))
+        if losses and 0 < win_rate_percent < 100
+        else None
+    )
+    avg_trades_per_year = total_trades / span_years
+
+    def _leg_summary(leg: dict[str, Any] | None) -> dict[str, Any] | None:
+        if leg is None:
+            return None
+        return {
+            "symbol": leg["symbol"],
+            "roi_percent": round(leg["roi_percent"], 2),
+            "buy_price": round(leg["entry_price"], 2),
+            "sell_price": round(leg["exit_price"], 2),
+            "start_date": leg["entry_date"].strftime("%Y-%m-%d"),
+            "end_date": leg["exit_date"].strftime("%Y-%m-%d"),
+            "holding_days": leg["holding_days"],
+        }
+
+    return {
+        "strategy_id": strategy_id,
+        "portfolio_name": str(portfolio_doc.get("strategy_name") or portfolio_doc.get("name") or "Unnamed"),
+        "starting_capital": round(starting_capital, 2),
+        "current_cumulative_pnl": round(float(cumulative_pnl[-1]), 2) if n else 0.0,
+        "positions_count": len(legs),
+        "equity_curve": equity_curve,
+        "monthly_breakup": monthly_breakup,
+        "metrics": {
+            "invested_capital": round(invested_capital, 2),
+            "current_capital": round(current_capital, 2),
+            "total_return_percent": round(total_return_percent, 2),
+            "cagr_percent": round(cagr_percent, 2),
+            "max_drawdown_percent": round(max_drawdown_percent, 2),
+            "max_drawdown_date": max_drawdown_date,
+            "win_rate_percent": round(win_rate_percent, 2),
+            "avg_winners_roi_percent": round(avg_winners_roi_percent, 2),
+            "avg_losers_roi_percent": round(avg_losers_roi_percent, 2),
+            "total_trades": total_trades,
+            "avg_trades_per_year": round(avg_trades_per_year, 2),
+            "risk_reward": round(risk_reward, 3) if risk_reward is not None else None,
+            "biggest_winner": _leg_summary(biggest_winner),
+            "biggest_loser": _leg_summary(biggest_loser),
+        },
+    }
 
 
 def _build_combained_portfolio_snapshot(portfolio_doc: dict[str, Any], investments: list[dict[str, Any]]) -> dict[str, Any]:

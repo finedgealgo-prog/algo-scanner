@@ -19,7 +19,8 @@ from .service import (
     get_scanner_portfolio_options,
     get_portfolio_settings,
     get_portfolio_detail,
-    get_portfolio_summary,
+    get_portfolio_trend,
+    get_portfolio_summary_page,
     get_sectors,
     invest_goldbees_strategy,
     rebalance_combained_portfolio,
@@ -491,9 +492,13 @@ async def scanner_delete_portfolio(portfolio_id: str) -> dict[str, Any]:
 
 
 @router.get("/portfolio_summary")
-async def scanner_portfolio_summary(portfolio_master_id: str = Query(default="")) -> list[dict[str, Any]]:
+async def scanner_portfolio_summary(
+    portfolio_master_id: str = Query(default=""),
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=15, ge=1, le=200),
+) -> dict[str, Any]:
     try:
-        return get_portfolio_summary(portfolio_master_id=portfolio_master_id)
+        return get_portfolio_summary_page(portfolio_master_id=portfolio_master_id, skip=skip, limit=limit)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -534,6 +539,18 @@ async def scanner_portfolio_detail(strategy_id: str) -> dict[str, Any]:
 async def scanner_combained_portfolio_detail(strategy_id: str) -> dict[str, Any]:
     try:
         return get_combained_portfolio_detail(strategy_id)
+    except ValueError as exc:
+        message = str(exc)
+        status_code = 404 if "not found" in message.lower() else 400
+        raise HTTPException(status_code=status_code, detail=message) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/portfolioTrend/{strategy_id}")
+async def scanner_portfolio_trend(strategy_id: str) -> dict[str, Any]:
+    try:
+        return get_portfolio_trend(strategy_id)
     except ValueError as exc:
         message = str(exc)
         status_code = 404 if "not found" in message.lower() else 400
