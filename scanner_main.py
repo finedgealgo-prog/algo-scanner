@@ -23,7 +23,12 @@ Run (from /media/ashok-innoppl/7CD60970D6092C48/algo-backend/algo.scanner):
     uvicorn scanner_main:app --reload --port 8002
 """
 
+import asyncio
+import logging
+
 from api import app  # noqa: E402  (runs api.py's module-level setup as-is)
+
+log = logging.getLogger(__name__)
 
 # Algo-only background loops; features/span_file.py and
 # features/backtest_engine.py stay on disk (shared features/ module) but the
@@ -50,3 +55,29 @@ app.router.on_startup = [f for f in app.router.on_startup if f.__name__ not in S
 from chart_api import router as chart_router  # noqa: E402
 
 app.include_router(chart_router)
+
+
+# ── FNO stocks / MCX commodities (moved from algo.websocket 2026-08-20 —
+# see fno_stocks.py/mcx_commodities.py docstrings for why) ─────────────────
+from fno_stocks import router as fno_stocks_router, _refresh_fno_cache  # noqa: E402
+from mcx_commodities import router as mcx_commodities_router  # noqa: E402
+
+app.include_router(fno_stocks_router)
+app.include_router(mcx_commodities_router)
+
+
+@app.on_event("startup")
+async def _auto_prewarm_fno_stocks() -> None:
+    """
+    Runs the /fno-stocks aggregation once at boot instead of on whichever
+    request happens to hit a cold (post-restart) cache — see
+    fno_stocks._refresh_fno_cache's docstring on why that cold path, run
+    inline on a request, is slow.
+    """
+    async def _bg():
+        try:
+            stocks = await _refresh_fno_cache()
+            log.info("[STARTUP] FNO stocks cache prewarmed (%d symbols).", len(stocks))
+        except Exception:
+            log.exception("[STARTUP] FNO stocks prewarm failed.")
+    asyncio.create_task(_bg())
