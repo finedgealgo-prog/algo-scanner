@@ -1354,10 +1354,11 @@ def _run_portfolio_job(job_id: str, request: dict):
 app    = FastAPI(title="Local Backtest API", version="2.0.0")
 sim_router = APIRouter()   # simulator routes live at /simulator/... (no extra prefix)
 
-# fno-stocks is a common/shared concern — code lives in shared/features/ but
-# is served ONLY from algo.websocket (8003), not mounted here too.
-# algo.scanner's own api (and chart_api.py, mounted alongside it) only
-# contains scanner/chart-specific routes.
+# fno-stocks and mcx-commodities are mounted on this process too — see
+# scanner_main.py, which mounts fno_stocks.py/mcx_commodities.py alongside
+# chart_api.py (moved here from algo.websocket 2026-08-20 to avoid that
+# process's live-tick event loop adding latency to these). Not in api.py
+# itself since scanner_main.py is the entrypoint that actually runs.
 
 
 class PTPortfolioIn(BaseModel):
@@ -1997,8 +1998,8 @@ async def _collectors_market_hours_schedule():
 
 
 _SCANNER_SNAPSHOT_IST = timezone(timedelta(hours=5, minutes=30))
-_SCANNER_SNAPSHOT_HOUR_IST = 15  # 15:45 IST — 15 min after NSE close, settlement tick has landed by then
-_SCANNER_SNAPSHOT_MINUTE_IST = 45
+_SCANNER_SNAPSHOT_HOUR_IST = 15  # 15:50 IST — 20 min after NSE close, settlement tick has landed by then
+_SCANNER_SNAPSHOT_MINUTE_IST = 50
 
 
 @app.on_event("startup")
