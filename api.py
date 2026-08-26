@@ -59,10 +59,7 @@ from features.broker_gateway import (
     broker_ticker_manager           as ticker_manager,
 )
 from features.mock_ticker import mock_ticker_manager
-from features.market_hours_scheduler import run_market_hours_scheduler
 from scanner.router import router as scanner_router
-from scanner.live_option_chain_collector import collector as _live_option_chain_collector
-from scanner.live_chain_snapshot_collector import collector as _live_chain_snapshot_collector
 from features.broker_gateway import (
     load_broker_instruments         as _load_kite_instruments,
     BROKER_INDEX_TOKENS             as KITE_INDEX_TOKENS,
@@ -1973,28 +1970,12 @@ async def _auto_start_ticker():
     asyncio.create_task(_bg())
 
 
-@app.on_event("startup")
-async def _collectors_market_hours_schedule():
-    """
-    Auto-stop the Live Option Chain Collector and Live Option Chain Snapshot
-    (the "day snapshot" stock/option-chain data fetchers) after market
-    close, auto-start both again ~09:10 next weekday — see
-    features/market_hours_scheduler.py. Their own /live-collector/{start,
-    stop} and /live-chain-snapshot/{start,stop} endpoints remain available
-    as a manual override at any time.
-    """
-    asyncio.create_task(run_market_hours_scheduler(
-        name="live-option-chain-collector",
-        start_fn=_live_option_chain_collector.start,
-        stop_fn=_live_option_chain_collector.stop,
-        is_running_fn=_live_option_chain_collector.status,
-    ))
-    asyncio.create_task(run_market_hours_scheduler(
-        name="live-chain-snapshot",
-        start_fn=_live_chain_snapshot_collector.start,
-        stop_fn=_live_chain_snapshot_collector.stop,
-        is_running_fn=_live_chain_snapshot_collector.status,
-    ))
+# Live Option Chain Collector and Live Option Chain Snapshot default to OFF
+# on boot (server capacity call, 2026-08-26) — no longer auto-started at
+# ~09:10 via market_hours_scheduler. Their own /live-collector/{start,stop}
+# and /live-chain-snapshot/{start,stop} endpoints (and the Admin Monitors
+# page) remain the only way to start them, for whichever days/sessions
+# they're actually needed.
 
 
 _SCANNER_SNAPSHOT_IST = timezone(timedelta(hours=5, minutes=30))
