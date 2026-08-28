@@ -310,6 +310,7 @@ def compute_sigma_scores_core(df_stocks, ev_date, expr, df_meta=None, mode="back
     idx_dict = df_hist.groupby("h_symbol", sort=False).indices
     last_pos = [v[-1] for v in idx_dict.values()]
     snap = df_hist.iloc[last_pos].copy().drop(columns=["ret"], errors="ignore")
+    snap["last_price_date"] = snap.index.strftime("%Y-%m-%d")
 
     if "h_symbol" not in snap.columns:
         snap["h_symbol"] = list(idx_dict.keys())
@@ -339,7 +340,7 @@ def compute_sigma_scores_core(df_stocks, ev_date, expr, df_meta=None, mode="back
         snap["rank"] = snap["score"].rank(ascending=False, method="first").astype(int)
         snap = snap.sort_values("rank")
         cols = [
-            "rank", "symbol", "sector", "universe", "score", "last_price",
+            "rank", "symbol", "sector", "universe", "score", "last_price", "last_price_date",
             "perf_1M", "perf_3M", "perf_6M", "perf_9M", "perf_1Y",
             "vol_1M", "vol_3M", "vol_6M", "vol_9M", "vol_1Y",
         ]
@@ -1255,6 +1256,7 @@ def ultra_backtest_v2_fastest_fixed_v3(
     metrics = {
         "invested_capital": float(initial_capital),
         "final_capital": float(round(final_val, 2)),
+        "idle_cash": float(round(cash, 2)),
         "total_return": float(round(total_ret, 2)),
         "gagr": float(round(cagr, 2)),
         "max_drawdown": float(round(maxdd, 2)),

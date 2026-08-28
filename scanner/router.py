@@ -51,7 +51,6 @@ from .service import (
 )
 
 from .live_option_chain_collector import collector as _live_option_chain_collector
-from .live_chain_snapshot_collector import collector as _live_chain_snapshot_collector
 
 router = APIRouter(prefix="/scanner", tags=["scanner"])
 
@@ -386,33 +385,24 @@ async def snapshot_live_option_chain_now() -> dict[str, Any]:
         return {"status": "error", "message": str(exc)}
 
 
-@router.post("/live-chain-snapshot/start")
-@router.get("/live-chain-snapshot/start")
-async def start_live_chain_snapshot() -> dict[str, Any]:
-    """Arms the per-minute full option-chain snapshot collector (real broker
-    LTP into option_chain_historical_data / option_chain_index_spot) — does
-    NOT run until this is called. Separate from /live-collector above, which
-    feeds a different collection (stock_data.option_chain) for a different
-    consumer. GET is registered alongside POST so the admin Monitors page's
-    "Start" button (and a plain browser link) can trigger it the same way
-    other rows there do."""
-    try:
-        return _live_chain_snapshot_collector.start()
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+@router.post("/live-collector/convert-now")
+@router.get("/live-collector/convert-now")
+async def convert_live_option_chain_now() -> dict[str, Any]:
+    """Admin "Convert Now" button (Monitors page) — converts TODAY's rows
+    (whatever is already in stock_data.option_chain right now, doesn't wait
+    for market close) to Parquet for every underlying, separately, under
+    shared/parquet_data/optimized/ — see live_chain_parquet_export.py's
+    module docstring for the exact layout. Convert-only: never deletes
+    anything from Mongo (delete_after=False on every call), unlike the
+    15:40 auto market-close path (api.py's _stop_collector_and_export_
+    today), which does. Exists so today's output can be checked by hand —
+    file counts, row counts, a spot-check of the actual Parquet — before
+    trusting the auto-clear path to run unattended."""
+    from scanner.live_chain_parquet_export import export_today
 
-
-@router.post("/live-chain-snapshot/stop")
-async def stop_live_chain_snapshot() -> dict[str, Any]:
-    try:
-        return _live_chain_snapshot_collector.stop()
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@router.get("/live-chain-snapshot/status")
-async def live_chain_snapshot_status() -> dict[str, Any]:
-    return _live_chain_snapshot_collector.status()
+    underlyings = _live_option_chain_collector.status().get("underlyings") or []
+    results = [export_today(u, delete_after=False) for u in underlyings]
+    return {"results": results, "ok_count": sum(1 for r in results if r["ok"]), "total": len(results)}
 
 
 @router.get("/remove_universe_field")

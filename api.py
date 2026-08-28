@@ -59,7 +59,10 @@ from features.broker_gateway import (
     broker_ticker_manager           as ticker_manager,
 )
 from features.mock_ticker import mock_ticker_manager
+from features.market_hours_scheduler import run_market_hours_scheduler
 from scanner.router import router as scanner_router
+from scanner.live_option_chain_collector import collector as _live_option_chain_collector
+from scanner.live_chain_parquet_export import export_and_clear_today as _export_and_clear_live_chain_today
 from features.broker_gateway import (
     load_broker_instruments         as _load_kite_instruments,
     BROKER_INDEX_TOKENS             as KITE_INDEX_TOKENS,
@@ -1970,12 +1973,55 @@ async def _auto_start_ticker():
     asyncio.create_task(_bg())
 
 
-# Live Option Chain Collector and Live Option Chain Snapshot default to OFF
-# on boot (server capacity call, 2026-08-26) — no longer auto-started at
-# ~09:10 via market_hours_scheduler. Their own /live-collector/{start,stop}
-# and /live-chain-snapshot/{start,stop} endpoints (and the Admin Monitors
-# page) remain the only way to start them, for whichever days/sessions
-# they're actually needed.
+# Live Option Chain Snapshot (a separate, sibling feature this hook used to
+# also schedule) was removed entirely (2026-08-26) — see
+# scanner/live_chain_snapshot_collector.py's git history; router.py's
+# /live-chain-snapshot/* endpoints and the Admin Monitors page row are gone
+# too. The Live Option Chain Collector below is unrelated and unaffected.
+
+
+def _stop_collector_and_export_today() -> dict:
+    """Composed stop_fn for the 09:15-15:40 schedule below: stop the
+    collector first (fast — sets an event, joins its thread with a 5s
+    timeout), then kick off that day's Parquet export + Mongo clear
+    (scanner/live_chain_parquet_export.py) on its own background thread so
+    a slow export (six underlyings, each a full-day Mongo read + Parquet
+    write) never blocks this scheduler's own poll loop or the FastAPI
+    event loop."""
+    result = _live_option_chain_collector.stop()
+    threading.Thread(
+        target=_export_and_clear_live_chain_today,
+        daemon=True,
+        name="live_chain_parquet_export",
+    ).start()
+    return result
+
+
+@app.on_event("startup")
+async def _live_collector_market_hours_schedule() -> None:
+    """
+    Live Option Chain Collector: auto-start 09:15 IST, auto-stop 15:40 IST,
+    Mon-Fri (server capacity call, 2026-08-26 — previously manual-only via
+    the Admin Monitors page; see the comment above this for why it was off
+    by default before today). Its own minute-loop aligns to the next wall-
+    clock :00 boundary (live_option_chain_collector.py's _run_minute_loop),
+    so a 09:15:00 start naturally produces the first stored snapshot at
+    09:16:00, matching what was asked for. The 15:40 stop additionally
+    triggers that day's Parquet export + Mongo clear — see
+    _stop_collector_and_export_today above and
+    scanner/live_chain_parquet_export.py's module docstring for the full
+    per-underlying export/clear design. /live-collector/{start,stop} and
+    the Admin Monitors page remain a manual override at any time, same as
+    every other market-hours-scheduled feature in this codebase.
+    """
+    asyncio.create_task(run_market_hours_scheduler(
+        name="live-option-chain-collector",
+        start_fn=_live_option_chain_collector.start,
+        stop_fn=_stop_collector_and_export_today,
+        is_running_fn=_live_option_chain_collector.status,
+        open_hhmm=(9, 15),
+        close_hhmm=(15, 40),
+    ))
 
 
 _SCANNER_SNAPSHOT_IST = timezone(timedelta(hours=5, minutes=30))

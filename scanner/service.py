@@ -2250,6 +2250,30 @@ def _build_live_price_map(
     return ltp_map, close_map
 
 
+def _compute_idle_cash(starting_capital: float, investments: list[dict[str, Any]]) -> float:
+    """
+    Idle (uninvested) cash, derived fresh from the investment ledger's own
+    entry/exit records every time — never persisted, so it can't drift out
+    of sync no matter how `investments` got to its current state (normal
+    trading, a manual edit, an external reset). Realized P&L from every
+    exit still on record compounds back in automatically (matches the
+    backtest engine's persistent `cash` variable), instead of only ever
+    reflecting the original starting_capital/N slot size.
+    """
+    active_cost = 0.0
+    realized_pnl = 0.0
+    for row in investments:
+        status = int(_safe_float(row.get("position_status"), 1) or 1)
+        entry_price = _safe_float(row.get("entry_price"))
+        if status == 1:
+            qty = int(_safe_float(row.get("position_qty") or row.get("qty"), 0))
+            active_cost += entry_price * qty
+        elif row.get("exit_price") is not None:
+            exit_qty = int(_safe_float(row.get("exit_qty") or row.get("position_qty"), 0))
+            realized_pnl += (_safe_float(row.get("exit_price")) - entry_price) * exit_qty
+    return starting_capital - active_cost + realized_pnl
+
+
 def _build_portfolio_snapshot(
     portfolio_doc: dict[str, Any],
     investments: list[dict[str, Any]],
@@ -2332,9 +2356,11 @@ def _build_portfolio_snapshot(
     current_value = round(current_value, 2)
     total_returns_pct = (total_returns / current_investment * 100.0) if current_investment else 0.0
     day_returns_pct = (day_returns / current_value * 100.0) if current_value else 0.0
+    idle_cash = round(_compute_idle_cash(_safe_float(portfolio_doc.get("starting_capital")), investments), 2)
 
     snapshot = {
         "portfolio_id": str(portfolio_doc.get("_id") or ""),
+        "idle_cash": idle_cash,
         "portfolio_name": str(portfolio_doc.get("strategy_name") or portfolio_doc.get("name") or "Unnamed").strip() or "Unnamed",
         "strategy_name": str(portfolio_doc.get("strategy_name") or portfolio_doc.get("name") or "Unnamed").strip() or "Unnamed",
         "portfolio_master_id": str(portfolio_doc.get("portfolio_master_id") or portfolio_doc.get("portfolio_id") or "").strip(),
@@ -4053,6 +4079,7 @@ def generate_stock_scores(payload: dict[str, Any]) -> dict[str, Any]:
         "universe",
         "score",
         "last_price",
+        "last_price_date",
         "perf_1M",
         "perf_3M",
         "perf_6M",
@@ -4066,7 +4093,7 @@ def generate_stock_scores(payload: dict[str, Any]) -> dict[str, Any]:
     ]
     for column in ordered_columns:
         if column not in latest.columns:
-            latest[column] = 0.0
+            latest[column] = "" if column == "last_price_date" else 0.0
 
     snapshot = latest[ordered_columns].replace([np.inf, -np.inf], np.nan).fillna(0.0).round(6)
     snapshot_rows = _attach_kite_tokens(snapshot.to_dict(orient="records"))
@@ -5122,8 +5149,15 @@ def rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
     score_map = {str(item.get("symbol")): item for item in stocks_scored}
     active_positions = [row for row in detail.get("investments", []) if int(row.get("position_status", 1) or 1) == 1]
 
+    db = MongoData()._db
+    starting_capital = _safe_float(detail.get("starting_capital"))
+    # Derived fresh from the ledger's own records every call — see
+    # _compute_idle_cash's docstring for why this replaced a persisted
+    # cash_balance field (that drifted out of sync whenever something
+    # outside rebalance_portfolio touched an investment doc directly).
+    cash_balance = _compute_idle_cash(starting_capital, detail.get("investments", []))
+
     total_investment_amount = sum(_safe_float(stock.get("ltp")) * int(_safe_float(stock.get("position_qty"), 0)) for stock in active_positions)
-    remaining_payment = _safe_float(detail.get("starting_capital")) - total_investment_amount
 
     exited_stocks: list[dict[str, Any]] = []
     update_status: list[dict[str, Any]] = []
@@ -5136,33 +5170,41 @@ def rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
         symbol = str(stock.get("symbol") or "").strip()
         current_rank = int(_safe_float((score_map.get(symbol) or {}).get("rank"), 999999))
         if symbol and current_rank > exit_rank_threshold:
-            ltp = _safe_float(stock.get("ltp"), _safe_float(stock.get("entry_price")))
+            entry_price = _safe_float(stock.get("entry_price"))
+            ltp = _safe_float(stock.get("ltp"), entry_price)
             qty = int(_safe_float(stock.get("position_qty"), 0))
+            entry_amount = round(entry_price * qty, 2)
             exit_value = qty * ltp
             ok = _update_position_as_exited(_as_object_id(stock.get("_id")), ltp, qty, current_rank)
             update_status.append({"symbol": symbol, "status": "Updated" if ok else "Failed"})
             exited_stocks.append(
                 {
                     "symbol": symbol,
+                    "entry_price": round(entry_price, 2),
+                    "entry_amount": entry_amount,
                     "exit_price": round(ltp, 2),
                     "exit_date": datetime.utcnow().isoformat(),
                     "exit_qty": qty,
                     "exit_value": round(exit_value, 2),
+                    "pnl": round(exit_value - entry_amount, 2),
                 }
             )
             exit_stock_investment_amount += exit_value
 
-    remaining_payment += exit_stock_investment_amount
+    cash_balance += exit_stock_investment_amount
     active_symbols = {str(p.get("symbol") or "").strip() for p in active_positions if int(p.get("position_status", 1) or 1) == 1}
-    new_stocks = [row for row in stocks_scored if int(_safe_float(row.get("rank"), 999999)) <= entry_rank_threshold and str(row.get("symbol") or "").strip() not in active_symbols][: len(exited_stocks)]
-    capital_per_stock = (remaining_payment / len(new_stocks)) if new_stocks else 0.0
-    db = MongoData()._db
-    for stock in new_stocks:
+    eligible_new_stocks = [row for row in stocks_scored if int(_safe_float(row.get("rank"), 999999)) <= entry_rank_threshold and str(row.get("symbol") or "").strip() not in active_symbols]
+    target_buy_count = len(exited_stocks)
+    capital_per_stock = (cash_balance / target_buy_count) if target_buy_count else 0.0
+    new_buy_investment_amount = 0.0
+    for stock in eligible_new_stocks:
+        if len(insert_status) >= target_buy_count:
+            break
         ltp = _safe_float(stock.get("last_price"))
         qty = int(capital_per_stock // ltp) if ltp > 0 else 0
         if qty <= 0:
             continue
-        investment_amount = qty * ltp
+        investment_amount = round(qty * ltp, 2)
         db[INVESTMENT_COLLECTION].insert_one(
             {
                 "symbol": stock.get("symbol"),
@@ -5177,17 +5219,30 @@ def rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
                 "universe": stock.get("universe"),
                 "score": stock.get("score"),
                 "rank": stock.get("rank"),
-                "investment_amount": round(investment_amount, 2),
+                "investment_amount": investment_amount,
             }
         )
-        insert_status.append({"symbol": stock.get("symbol"), "status": "Inserted"})
-        remaining_payment -= investment_amount
+        insert_status.append(
+            {
+                "symbol": stock.get("symbol"),
+                "status": "Inserted",
+                "entry_price": round(ltp, 2),
+                "qty": qty,
+                "investment_amount": investment_amount,
+                "rank": stock.get("rank"),
+                "sector": stock.get("sector"),
+                "score": stock.get("score"),
+            }
+        )
+        cash_balance -= investment_amount
+        new_buy_investment_amount += investment_amount
         _clear_portfolio_summary_cache()
 
     return {
         "total_investment_before": round(total_investment_amount, 2),
         "exit_stock_value": round(exit_stock_investment_amount, 2),
-        "remaining_capital_after": round(remaining_payment, 2),
+        "new_buy_amount": round(new_buy_investment_amount, 2),
+        "remaining_capital_after": round(cash_balance, 2),
         "exited_count": len(exited_stocks),
         "new_buy_count": len(insert_status),
         "exited_stocks": exited_stocks,
