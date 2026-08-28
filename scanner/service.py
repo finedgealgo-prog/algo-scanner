@@ -379,9 +379,18 @@ def _load_latest_closes(symbols: list[str]) -> dict[str, float]:
     if not symbols:
         return {}
     db = MongoData()._db
+    # Strictly BEFORE today — once today's own EOD close lands in this
+    # collection (written shortly after market close), an unfiltered "most
+    # recent row" query starts returning today's close instead of
+    # yesterday's, which collapses every after-hours Day P&L to (ltp - ltp)
+    # = 0 since ltp still holds today's closing price at that point. Callers
+    # of this (Day P&L, day-change%) mean "change since the previous
+    # session's close", not "most recent close on file", so today is always
+    # excluded here regardless of market hours.
+    today_str = datetime.now(_IST).strftime("%Y-%m-%d")
     rows = list(
         db[HISTORY_COLLECTION].find(
-            {"h_symbol": {"$in": symbols}},
+            {"h_symbol": {"$in": symbols}, "ch_timestamp": {"$lt": today_str}},
             {"_id": 0, "h_symbol": 1, "ch_timestamp": 1, "ch_closing_price": 1},
         ).sort([("h_symbol", 1), ("ch_timestamp", -1)])
     )
