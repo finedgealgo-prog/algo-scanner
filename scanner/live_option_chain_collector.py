@@ -56,7 +56,7 @@ the 60s window) isn't tracked — each stored document is a last-quote
 
 import logging
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from pymongo import MongoClient
 
@@ -173,12 +173,23 @@ class LiveOptionChainCollector:
 
     def _run_minute_loop(self) -> None:
         while not self._stop_event.is_set():
-            now = datetime.now()
+            # Explicit UTC, not naked datetime.now() — that reads the system
+            # clock's own timezone (IST on a local dev box, UTC in prod),
+            # silently storing IST-labeled-as-UTC minute buckets on a
+            # non-UTC machine. Stays UTC (not IST) to match entry_time/
+            # exit_time (already true UTC — see project memory "utc-
+            # standardization") and the crypto sibling collector's window
+            # query, which is built from the frontend's UTC-instant
+            # nowIsoTs() — mixing conventions between the two collectors
+            # that write into the same stock_data.option_chain collection
+            # would be its own landmine. Display-side IST conversion belongs
+            # in the API/frontend layer, not in storage.
+            now = datetime.now(timezone.utc)
             next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
             sleep_for = (next_minute - now).total_seconds()
             if self._stop_event.wait(timeout=max(sleep_for, 0.1)):
                 break
-            self._take_snapshot(next_minute.strftime("%Y-%m-%dT%H:%M:00"))
+            self._take_snapshot(next_minute.strftime("%Y-%m-%dT%H:%M:00Z"))
 
     def _build_snapshot_docs(self, minute_ts: str) -> list[dict]:
         """One doc per strike with a real quote right now, for EVERY expiry —
@@ -202,16 +213,19 @@ class LiveOptionChainCollector:
         algo.websocket's actual warm state rather than re-deriving a colder
         copy of it here.
 
-        strike_window=30 (matching live_greeks_chain_socket.py's
-        UI_CHAIN_STRIKE_WINDOW, which is exactly what this endpoint always
-        applies) rather than the full unwindowed listed range: confirmed by
-        direct comparison that's where real liquidity actually lives — the
-        full range (~3946 contracts across every expiry) measured ~10 real
-        quotes; the same expiries through this endpoint's 30-window get
-        real ltp on close to 100% of strikes for the near expiries. The
-        far-listed strikes outside that window were never going to have a
-        quote at any minute, on any broker — asking for them just multiplied
-        REST calls (and 429 risk) against Dhan for nothing."""
+        Passes strike_window=30 explicitly as a query param (the endpoint's
+        own default is unwindowed — UI_CHAIN_STRIKE_WINDOW was widened to 0
+        for the live UI chain view on 2026-08-28, this collector's request
+        stays narrow on purpose) rather than the full unwindowed listed
+        range: confirmed by direct comparison that's where real liquidity
+        actually lives — the full range (~3946 contracts across every
+        expiry) measured ~10 real quotes; the same expiries through a
+        30-window get real ltp on close to 100% of strikes for the near
+        expiries. The far-listed strikes outside that window were never
+        going to have a quote at any minute, on any broker — asking for them
+        just multiplied REST calls (and 429 risk) against Dhan, and CPU on
+        algo.websocket building/serializing the unwindowed chain, for
+        nothing."""
         import requests
 
         with self._lock:
@@ -225,7 +239,7 @@ class LiveOptionChainCollector:
             try:
                 resp = requests.get(
                     f"{self._chain_api_base}/live-greeks-chain/{underlying}",
-                    params={"expiry": expiry},
+                    params={"expiry": expiry, "strike_window": 30},
                     timeout=15,
                 )
                 resp.raise_for_status()
@@ -294,7 +308,7 @@ class LiveOptionChainCollector:
             return {"status": "error", "message": "No active_option_tokens found for " + str(self._underlyings)}
 
         self._warm_chain_feed()
-        minute_ts = datetime.now().strftime("%Y-%m-%dT%H:%M:00")
+        minute_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:00Z")
         docs = self._build_snapshot_docs(minute_ts)
         if not docs:
             return {

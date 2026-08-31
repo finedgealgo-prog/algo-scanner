@@ -16,7 +16,7 @@ import re
 import time
 import warnings
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 
 import numpy as np
 import numexpr as ne
@@ -1402,7 +1402,7 @@ def ultra_backtest_v2_fastest_fixed_v3(
 
     closed_df = _closed_trades_fifo(df_tr, exclude_symbols=("gold_bees_1",))
     if SAVE_EXCEL and not closed_df.empty:
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         closed_df.to_csv(f"holding_peaks_{today_str}.csv", index=False)
         print(f"📁 holding_peaks_{today_str}.csv saved")
 
@@ -1554,7 +1554,7 @@ def ultra_backtest_v2_fastest_fixed_v3(
 
         if not df_eq.empty:
             if SAVE_EXCEL and not closed_df.empty:
-                today_str = datetime.now().strftime("%Y-%m-%d")
+                today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                 closed_df.to_csv(f"closed_trades_{today_str}.csv", index=False)
                 print(f"📁 closed_trades_{today_str}.csv saved")
             df_eq_curve = df_eq.copy()

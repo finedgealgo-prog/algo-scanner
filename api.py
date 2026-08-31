@@ -45,6 +45,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from starlette.routing import WebSocketRoute
 
+from features.nse_market_hours import is_nse_market_hours, nse_trade_date
 from features.backtest_engine import run_backtest
 from features.portfolio_worker import strategy_worker
 from features.mongo_data     import MongoData
@@ -147,7 +148,7 @@ def _default_runtime_trade_date(value: str | None = None, date_hint: str | None 
         return normalized_date
     normalized_mode = _normalize_runtime_activation_mode(value)
     if normalized_mode in {"live", "fast-forward", "forward-test"}:
-        return datetime.now(IST).strftime("%Y-%m-%d")
+        return nse_trade_date()
     return ""
 
 
@@ -580,9 +581,11 @@ def _shift_datetime_string_by_minutes(value: Any, minutes: int) -> Any:
     if parsed_value is None:
         return value
     shifted_value = parsed_value - timedelta(minutes=minutes)
-    if "." in str(value or ""):
-        return shifted_value.strftime("%Y-%m-%d %H:%M:%S.%f")
-    return shifted_value.strftime("%Y-%m-%d %H:%M:%S")
+    # Always output true-UTC 'T...Z' regardless of the input's own format —
+    # every "now" source on this platform is true UTC already (see the
+    # UTC-standardization plan), so an old un-migrated/space-separated
+    # input's *value* is still correct UTC; only its label was ever wrong.
+    return shifted_value.strftime("%Y-%m-%dT%H:%M:%S.") + f"{shifted_value.microsecond // 1000:03d}Z"
 
 
 def _load_strategy_time_difference_minutes(db: MongoData, activation_mode: str) -> int:
@@ -699,7 +702,7 @@ def _resolve_daily_portfolio(
     normalized_mode = _normalize_runtime_activation_mode(activation_mode)
     trade_date = _default_runtime_trade_date(normalized_mode, str(trade_date_hint or "").strip()[:10])
     if not trade_date:
-        trade_date = datetime.now(IST).strftime("%Y-%m-%d")
+        trade_date = nse_trade_date()
     normalized_trade_index = _extract_trade_index(trade_index)
 
     collection = db._db[ALGO_TRADE_PORTFOLIO_COLLECTION]
@@ -3163,7 +3166,7 @@ def _fetch_manual_order_kite_cache(raw_db, kite_doc: dict | None) -> dict[tuple,
     a real Kite account is configured for placing this order.
     """
     global _manual_order_kite_cache, _manual_order_kite_cache_date
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if _manual_order_kite_cache_date == today and _manual_order_kite_cache:
         return _manual_order_kite_cache
 
@@ -3820,7 +3823,7 @@ def _terminal_doc_to_price_payload(doc: dict) -> "TerminalOrderIn":
 
 
 async def _build_terminal_dashboard(raw_db, user_id: str) -> dict:
-    now_str = datetime.now(IST).strftime("%Y-%m-%dT%H:%M:%S")
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def _load_snapshot():
         balance = _ensure_terminal_balance(raw_db, user_id, now_str)
@@ -3921,7 +3924,7 @@ async def terminal_place_order(body: TerminalOrderIn, current_user: dict = Depen
         return {"status": "error", "message": "Price unavailable for this instrument. Try again."}
 
     user_id = _terminal_user_id(current_user)
-    now_str = datetime.now(IST).strftime("%Y-%m-%dT%H:%M:%S")
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         side_effects = await asyncio.to_thread(_apply_terminal_order_side_effects, raw_db, user_id, body, price, now_str)
     except ValueError as exc:
@@ -4085,7 +4088,7 @@ def _get_dhan_scrip_master_rows() -> list[dict]:
     so the file is fetched at most once a day no matter how many instruments sync.
     """
     import io as _io, csv as _csv, requests as _req
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if _DHAN_SCRIP_MASTER_CACHE.get("rows") and _DHAN_SCRIP_MASTER_CACHE.get("date") == today_str:
         return _DHAN_SCRIP_MASTER_CACHE["rows"]
 
@@ -4190,7 +4193,7 @@ def _get_dhan_index_option_master() -> dict[str, list[dict]]:
     scrip master CSV. The CSV is ~30MB, so it's downloaded once per calendar day and
     reused for every call that day, same caching shape as _get_dhan_fno_master() above.
     """
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if _DHAN_INDEX_OPTION_CACHE.get("rows") and _DHAN_INDEX_OPTION_CACHE.get("date") == today_str:
         return _DHAN_INDEX_OPTION_CACHE["rows"]
 
@@ -4243,7 +4246,7 @@ def _get_dhan_index_future_master() -> dict[str, list[dict]]:
     (they only ever kept OPTSTK/OPTIDX), so there's no Mongo collection to query —
     this reads the CSV directly instead, same as the option masters do.
     """
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if _DHAN_INDEX_FUTURE_CACHE.get("rows") and _DHAN_INDEX_FUTURE_CACHE.get("date") == today_str:
         return _DHAN_INDEX_FUTURE_CACHE["rows"]
 
@@ -4326,7 +4329,7 @@ def _sync_dhan_index_option_tokens(instrument: str) -> dict:
     try:
         col = db._db["active_option_tokens"]
         _ensure_active_option_tokens_index(col)
-        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%fZ")
         expiries: set[str] = set()
         ops = []
         for c in contracts:
@@ -4408,7 +4411,7 @@ def _sync_dhan_index_future_tokens(instrument: str) -> dict:
     try:
         col = db._db["active_option_tokens"]
         _ensure_active_option_tokens_index(col)
-        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%fZ")
         expiries: set[str] = set()
         ops = []
         for c in contracts:
@@ -4469,7 +4472,7 @@ def _get_dhan_commodity_master() -> dict[str, list[dict]]:
     on futures (OPTFUT, opt_type CE/PE). Underlyings aren't a fixed list like the indices;
     they're discovered straight from whatever Dhan's scrip master actually carries.
     """
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if _DHAN_COMMODITY_MASTER_CACHE.get("rows") and _DHAN_COMMODITY_MASTER_CACHE.get("date") == today_str:
         return _DHAN_COMMODITY_MASTER_CACHE["rows"]
 
@@ -4529,7 +4532,7 @@ def _sync_dhan_commodity_tokens(instrument: str) -> dict:
     try:
         col = db._db["active_option_tokens"]
         _ensure_active_option_tokens_index(col)
-        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%fZ")
         expiries: set[str] = set()
         ops = []
         for c in contracts:
@@ -4789,8 +4792,8 @@ def _process_flattrade_postback_payload(
                             "status": "COMPLETE",
                             "fill_price": float(fill_price or 0),
                             "fill_qty": int(fill_qty or 0),
-                            "filled_at": datetime.now().strftime('%Y-%m-%dT%H:%M:%S'),
-                            "updated_at": datetime.now().strftime('%Y-%m-%dT%H:%M:%S'),
+                            "filled_at": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                            "updated_at": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                         }},
                     )
                     _sync_live_exit_fill(local_db, trade_id, leg_id, exit_reason, fill_price)
@@ -5484,7 +5487,7 @@ def _start_monitor_services(trade_date: str = '') -> dict:
     import threading
     import asyncio
 
-    normalized_trade_date = str(trade_date or '').strip() or datetime.now().strftime('%Y-%m-%d')
+    normalized_trade_date = str(trade_date or '').strip() or nse_trade_date()
     print(
         f'[MONITOR START REQUEST] '
         f'trade_date={normalized_trade_date} '
@@ -5509,10 +5512,10 @@ def _build_monitor_status_payload() -> dict:
     supervisor_status = live_fast_monitor_supervisor.get_status()
     ticker_status = ticker_manager.get_status()
     return {
-        'server_time': datetime.now().strftime('%Y-%m-%dT%H:%M:%S'),
+        'server_time': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'running': bool(supervisor_status.get('running')),
         'monitor_status': 'running' if bool(supervisor_status.get('running')) else 'stopped',
-        'trade_date': str(supervisor_status.get('trade_date') or datetime.now().strftime('%Y-%m-%d')),
+        'trade_date': str(supervisor_status.get('trade_date') or nse_trade_date()),
         'started_at': str(supervisor_status.get('started_at') or ''),
         'last_tick_at': str(supervisor_status.get('last_tick_at') or ''),
         'last_refresh_at': str(supervisor_status.get('last_refresh_at') or ''),
@@ -5572,7 +5575,7 @@ def _build_live_ltp_payload(active_contracts: list[dict], now_ts: str) -> list[d
 def _save_market_kite_session(session: dict) -> None:
     api_key = session.get("api_key") or str(getattr(get_kite_instance(), "api_key", "") or "").strip()
     access_token = session.get("access_token")
-    login_time = datetime.now().isoformat()
+    login_time = datetime.now(timezone.utc).isoformat()
     update_fields = {
         "broker": "kite",
         "api_key": api_key,
@@ -5609,7 +5612,7 @@ def _clear_market_kite_session() -> None:
     try:
         local_db._db["kite_market_config"].update_one(
             {"enabled": True},
-            {"$set": {"access_token": "", "login_time": datetime.now().isoformat()}},
+            {"$set": {"access_token": "", "login_time": datetime.now(timezone.utc).isoformat()}},
             upsert=True,
         )
     finally:
@@ -6005,7 +6008,7 @@ def _build_monitor_action_page(*, running: bool, trade_date: str = '') -> str:
     button_label = 'Stop Listening' if running else 'Start Listening'
     button_href = '/monitor/stop' if running else '/monitor/start'
     button_class = 'danger' if running else 'success'
-    trade_date_text = str(trade_date or '').strip() or datetime.now().strftime('%Y-%m-%d')
+    trade_date_text = str(trade_date or '').strip() or nse_trade_date()
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -6479,7 +6482,7 @@ def _sync_active_option_tokens(instrument: str) -> dict:
     if not normalized_instrument:
         raise HTTPException(status_code=400, detail="Instrument is required")
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     db = MongoData()
     try:
         credentials_loaded = load_credentials_from_db(db)
@@ -6499,7 +6502,7 @@ def _sync_active_option_tokens(instrument: str) -> dict:
 
         # Special case: iterate ALL non-index FNO stock underlyings
         if normalized_instrument == "FNO-STOCKS":
-            now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+            now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%fZ")
             created_count = 0
             updated_count = 0
             contracts_processed = 0
@@ -6620,7 +6623,7 @@ def _sync_active_option_tokens(instrument: str) -> dict:
                 ),
             }
 
-        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%fZ")
         created_count = 0
         updated_count = 0
         contracts_processed = 0
@@ -7341,7 +7344,7 @@ def _build_chain_payload_sync(normalized: str, expiry: str) -> dict:
         print(f"[REST-CHAIN TIMING] {normalized}  {label}: {(time.perf_counter() - _t0) * 1000:.0f}ms elapsed", flush=True)
 
     db = MongoData()
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     tok_col = db._db["active_option_tokens"]
     _lap("db_connect")
 
@@ -7664,15 +7667,6 @@ _CHAIN_MARKET_OPEN_HHMM = (9, 10)
 _CHAIN_MARKET_CLOSE_HHMM = (15, 35)
 
 
-def _is_nse_market_hours_now() -> bool:
-    now = datetime.now()
-    if now.weekday() >= 5:  # Sat/Sun
-        return False
-    open_t = now.replace(hour=_CHAIN_MARKET_OPEN_HHMM[0], minute=_CHAIN_MARKET_OPEN_HHMM[1], second=0, microsecond=0)
-    close_t = now.replace(hour=_CHAIN_MARKET_CLOSE_HHMM[0], minute=_CHAIN_MARKET_CLOSE_HHMM[1], second=0, microsecond=0)
-    return open_t <= now <= close_t
-
-
 async def _chain_refresh_loop() -> None:
     """
     Runs forever in the background (started at app startup, see
@@ -7684,16 +7678,17 @@ async def _chain_refresh_loop() -> None:
     doing so on top of the shared gate would only slow refreshes down
     further for no benefit.
 
-    Gated to NSE market hours (_is_nse_market_hours_now) — outside that
-    window this is skipped entirely, even if some stale browser tab is still
-    hitting /scanner/rest-option-chain/... and keeping active_pairs non-empty.
-    Without this, this was the one Dhan-hitting loop in the whole app with no
-    market-hours check at all, unlike every other Dhan-facing background
-    monitor (ticker, chain collector, snapshot collector, ...), which all
-    already stop themselves at close via market_hours_scheduler.
+    Gated to NSE market hours (features.nse_market_hours.is_nse_market_hours)
+    — outside that window this is skipped entirely, even if some stale
+    browser tab is still hitting /scanner/rest-option-chain/... and keeping
+    active_pairs non-empty. Without this, this was the one Dhan-hitting loop
+    in the whole app with no market-hours check at all, unlike every other
+    Dhan-facing background monitor (ticker, chain collector, snapshot
+    collector, ...), which all already stop themselves at close via
+    market_hours_scheduler.
     """
     while True:
-        if not _is_nse_market_hours_now():
+        if not is_nse_market_hours(open_hhmm=_CHAIN_MARKET_OPEN_HHMM, close_hhmm=_CHAIN_MARKET_CLOSE_HHMM):
             await asyncio.sleep(_CHAIN_REFRESH_IDLE_SLEEP_SECONDS)
             continue
 
@@ -7797,7 +7792,7 @@ def _run_bg_sync(instrument: str) -> None:
     global _bg_sync_state
     _bg_sync_state["running"] = True
     _bg_sync_state["instrument"] = instrument
-    _bg_sync_state["started_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    _bg_sync_state["started_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     _bg_sync_state["finished_at"] = ""
     _bg_sync_state["result"] = None
     _bg_sync_state["error"] = ""
@@ -7808,7 +7803,7 @@ def _run_bg_sync(instrument: str) -> None:
         _bg_sync_state["error"] = str(exc)
     finally:
         _bg_sync_state["running"] = False
-        _bg_sync_state["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _bg_sync_state["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 

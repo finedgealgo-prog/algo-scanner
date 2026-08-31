@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import polars as pl
@@ -88,7 +88,11 @@ def _fetch_day(coll, underlying: str, day: str) -> tuple[pl.DataFrame, list]:
 
 def _transform(df: pl.DataFrame) -> pl.DataFrame:
     df = df.with_columns(
-        pl.col("timestamp").str.to_datetime("%Y-%m-%dT%H:%M:%S"),
+        # Strip a trailing UTC 'Z' marker if present — the writer (service.py's
+        # sync_live_option_chain_snapshot) now stamps it, but rows written
+        # before that fix (or not yet backfilled by the migration script)
+        # won't have it; strict %S-only parsing must accept both.
+        pl.col("timestamp").str.strip_suffix("Z").str.to_datetime("%Y-%m-%dT%H:%M:%S"),
         pl.col("expiry").str.to_date(),
         pl.col("type").alias("option_type"),
         pl.col("strike").round(0).cast(pl.Int32),
@@ -172,7 +176,7 @@ def export_today(underlying: str, delete_after: bool = False, day: str | None = 
     pass True from export_and_clear_today (the 15:40 auto path); the Admin
     'Convert Now' button always calls this with delete_after=False."""
     underlying = underlying.strip().upper()
-    day = day or datetime.now().strftime("%Y-%m-%d")
+    day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     year, month = int(day[:4]), int(day[5:7])
 
     client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)

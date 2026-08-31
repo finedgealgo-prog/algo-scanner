@@ -4,7 +4,7 @@ import calendar
 import re
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -15,6 +15,7 @@ from bson.errors import InvalidId
 from pymongo import UpdateOne
 
 from features.mongo_data import MongoData
+from features.nse_market_hours import IST as _IST, nse_trade_date
 from features.kite_broker import get_kite_instance
 from features.spot_atm_utils import KITE_INDEX_TOKENS
 
@@ -149,7 +150,7 @@ def _coerce_score_date(raw_value: Any) -> datetime:
     if isinstance(raw_value, datetime):
         return raw_value
     if not raw_value:
-        return datetime.now()
+        return datetime.now(_IST).replace(tzinfo=None)  # NSE trading-day concept
     try:
         return datetime.fromisoformat(str(raw_value))
     except Exception:
@@ -978,7 +979,7 @@ def _bulk_upsert_scanner_daily_quotes(
 
 
 def sync_scanner_daily_market_snapshot() -> dict[str, Any]:
-    started_at = datetime.now()
+    started_at = datetime.now(timezone.utc)
     print(f"\n🕒 Starting scanner daily market snapshot — {started_at.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
 
     db = MongoData()._db
@@ -1023,7 +1024,7 @@ def sync_scanner_daily_market_snapshot() -> dict[str, Any]:
         batch_size=1000,
     )
 
-    elapsed = round((datetime.now() - started_at).total_seconds(), 2)
+    elapsed = round((datetime.now(timezone.utc) - started_at).total_seconds(), 2)
     print(
         f"🎉 Snapshot completed. stock_upserts={stock_done} index_upserts={index_done} elapsed={elapsed}s",
         flush=True,
@@ -1160,7 +1161,7 @@ def _transform_scanner_index_candles(
 
 
 def sync_market_holidays(year: int | None = None) -> dict[str, Any]:
-    requested_year = int(year or datetime.now().year)
+    requested_year = int(year or nse_trade_date()[:4])
     holidays = NSE_MARKET_HOLIDAYS.get(requested_year)
     if not holidays:
         raise ValueError(f"Holiday data not configured for year {requested_year}.")
@@ -2850,7 +2851,7 @@ def generate_stock_scores(payload: dict[str, Any]) -> dict[str, Any]:
     formula = str(payload.get("formula") or DEFAULT_FORMULA)
     score_date = _coerce_score_date(payload.get("score_date"))
     if pd.isna(score_date):
-        score_date = datetime.now()
+        score_date = datetime.now(_IST).replace(tzinfo=None)
 
     if index_names:
         symbols_override = _get_symbols_from_universe_history(index_names, score_date)
@@ -3471,7 +3472,7 @@ def rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
         "max_price": None,
         "top_n": detail.get("entry_rank"),
         "total_capital": detail.get("starting_capital"),
-        "score_date": datetime.now().strftime("%Y-%m-%d"),
+        "score_date": nse_trade_date(),
         "formula": detail.get("formula"),
     }
     score_result = generate_stock_scores(score_request)

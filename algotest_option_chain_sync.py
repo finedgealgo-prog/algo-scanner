@@ -247,8 +247,17 @@ def _make_token(underlying: str, expiry: str, strike: float, opt_type: str) -> s
 
 def _parse_response(raw: dict[str, Any], underlying: str) -> tuple[list[dict], list[dict], list[dict]]:
     """Returns (spot_docs, futures_docs, chain_docs)."""
-    ts = str(raw.get("candle") or "")[:19]
-    if not ts:
+    # AlgoTest's own 'candle' echo is IST (matches the candle_ts we requested
+    # it with, itself built from _minutes_for_day's IST market-hours grid) —
+    # shift to true UTC before storing, per the UTC-standardization plan.
+    # The value used to actually QUERY AlgoTest (candle_ts) stays IST; only
+    # what we persist changes.
+    ts_ist = str(raw.get("candle") or "")[:19]
+    if not ts_ist:
+        return [], [], []
+    try:
+        ts = (datetime.strptime(ts_ist, "%Y-%m-%dT%H:%M:%S") - timedelta(hours=5, minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
         return [], [], []
 
     spot_docs: list[dict] = []

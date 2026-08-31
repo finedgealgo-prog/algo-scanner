@@ -15,6 +15,7 @@ from bson.errors import InvalidId
 from pymongo import UpdateOne
 
 from features.mongo_data import MongoData
+from features.nse_market_hours import nse_trade_date
 from features.kite_broker import get_kite_instance
 from features.spot_atm_utils import KITE_INDEX_TOKENS
 from features.broker_gateway import dhan_quote_post_blocking as _dhan_quote_post_blocking
@@ -182,7 +183,10 @@ def _coerce_score_date(raw_value: Any) -> datetime:
     if isinstance(raw_value, datetime):
         return raw_value
     if not raw_value:
-        return datetime.now()
+        # NSE trading-day concept — IST wall clock, not system clock; naive
+        # (not tz-aware) to match the other branches' return shape (raw_value
+        # passed through, or datetime.fromisoformat() of a naive string).
+        return datetime.now(_IST).replace(tzinfo=None)
     try:
         return datetime.fromisoformat(str(raw_value))
     except Exception:
@@ -1265,8 +1269,8 @@ def sync_scanner_daily_market_snapshot() -> dict[str, Any]:
 
 
 def _sync_scanner_daily_market_snapshot_impl() -> dict[str, Any]:
-    started_at = datetime.now()
-    print(f"\n🕒 Starting scanner daily market snapshot — {started_at.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    started_at = datetime.now(timezone.utc)
+    print(f"\n🕒 Starting scanner daily market snapshot — {started_at.strftime('%Y-%m-%d %H:%M:%S')} UTC", flush=True)
 
     db = MongoData()._db
     broker = _get_active_broker()
@@ -1339,7 +1343,7 @@ def _sync_scanner_daily_market_snapshot_impl() -> dict[str, Any]:
         batch_size=1000,
     )
 
-    elapsed = round((datetime.now() - started_at).total_seconds(), 2)
+    elapsed = round((datetime.now(timezone.utc) - started_at).total_seconds(), 2)
     print(
         f"🎉 Snapshot completed. stock_upserts={stock_done} index_upserts={index_done} elapsed={elapsed}s",
         flush=True,
@@ -1526,8 +1530,12 @@ def sync_live_option_chain_snapshot() -> dict[str, Any]:
     tok_col = db._db["active_option_tokens"]
     broker_filter = active_token_broker_filter(db)
 
-    now = datetime.now(_IST)
-    ts = now.strftime("%Y-%m-%dT%H:%M:%S")
+    # Phase D of the UTC-standardization plan: option_chain_historical_data
+    # is now stored as true UTC (was naive IST) — see the migration script
+    # and the paired reader-side fixes in mtm_historical_data.py /
+    # option_chain_manager.py.
+    now = datetime.now(timezone.utc)
+    ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     underlyings = sorted({
         str(u).strip().upper()
@@ -1697,7 +1705,7 @@ def _transform_scanner_index_candles(
 
 
 def sync_market_holidays(year: int | None = None) -> dict[str, Any]:
-    requested_year = int(year or datetime.now().year)
+    requested_year = int(year or nse_trade_date()[:4])
     holidays = NSE_MARKET_HOLIDAYS.get(requested_year)
     if not holidays:
         raise ValueError(f"Holiday data not configured for year {requested_year}.")
@@ -4019,7 +4027,7 @@ def generate_stock_scores(payload: dict[str, Any]) -> dict[str, Any]:
     formula = str(payload.get("formula") or DEFAULT_FORMULA)
     score_date = _coerce_score_date(payload.get("score_date"))
     if pd.isna(score_date):
-        score_date = datetime.now()
+        score_date = datetime.now(_IST).replace(tzinfo=None)
 
     if index_names:
         symbols_override = _get_symbols_from_universe_history(index_names, score_date)
@@ -5150,7 +5158,7 @@ def rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
         "max_price": None,
         "top_n": detail.get("entry_rank"),
         "total_capital": detail.get("starting_capital"),
-        "score_date": datetime.now().strftime("%Y-%m-%d"),
+        "score_date": nse_trade_date(),
         "formula": detail.get("formula"),
     }
     score_result = generate_stock_scores(score_request)
