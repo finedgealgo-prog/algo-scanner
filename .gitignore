@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 .env
+
+# generated files
+regime_events_*.xlsx
+logs/

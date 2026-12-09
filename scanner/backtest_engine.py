@@ -522,6 +522,10 @@ def ultra_backtest_v2_fastest_fixed_v3(
     STOPLOSS_STATUS=False,
     STOPLOSS_PERCENT=None,
     STOPLOSS_BUY_TIMING="same_day",  # "same_day" or "next_day" — timing of the replacement buy only
+    REUSE_LEFTOVER_CASH_STATUS=False,  # toggle: candidate too expensive for its own
+    # fixed slot (qty=0) rolls that slot's cash into the remaining candidates'
+    # slots instead of leaving it idle. Off by default — existing strategies
+    # keep their original fixed cash/len(candidates) sizing unless opted in.
 ):
     print("REBALANCE_FREQUENCY",REBALANCE_FREQUENCY,"INDICATOR_NAME",INDICATOR_NAME,"INDICATOR_PARAMS",INDICATOR_PARAMS)
     """
@@ -1053,20 +1057,43 @@ def ultra_backtest_v2_fastest_fixed_v3(
                     candidates = [s for s in top_syms if holdings.get(s, 0) == 0]
                     print(f"  [BUY REENTER] top_n={top_n} | top_syms={top_syms} | already_held={[s for s in top_syms if holdings.get(s,0)>0]} | candidates={candidates}")
                     if candidates and cash > 0:
-                        alloc = cash / len(candidates)
+                        # Pass 1: same fixed cash/len(candidates) slot every candidate
+                        # always got — identical to REUSE off. A candidate too expensive
+                        # for its own slot (qty=0) is tracked in `skipped`, not bought.
+                        fixed_alloc = cash / len(candidates)
                         buy_block = []
+                        skipped = []
+                        leftover = 0.0
                         for sym in candidates:
                             p = fast_price(sym, buy_d)
                             if p and p > 0:
-                                qty = int(alloc // p)
+                                qty = int(fixed_alloc // p)
                                 if qty > 0:
                                     holdings[sym] = qty
                                     holdings_buy_price[sym] = float(p)
                                     buy_block.append((sym, qty, float(p)))
+                                    leftover += fixed_alloc - qty * p
                                 else:
-                                    print(f"    [SKIP] {sym} — qty=0 (alloc={alloc:.2f}, price={p})")
+                                    print(f"    [SKIP] {sym} — qty=0 (alloc={fixed_alloc:.2f}, price={p})")
+                                    skipped.append((sym, p))
+                                    leftover += fixed_alloc
                             else:
                                 print(f"    [SKIP] {sym} — no price on {buy_d}")
+                        # REUSE_LEFTOVER_CASH_STATUS (Pass 2): spend the pooled leftover
+                        # buying the candidates Pass 1 skipped, in rank order — e.g. one
+                        # stock priced above its own slot (skipped) can still get bought
+                        # once enough other slots' unused cash has pooled up. Off by
+                        # default; every already-bought candidate's qty is untouched.
+                        if REUSE_LEFTOVER_CASH_STATUS:
+                            for sym, p in skipped:
+                                if leftover <= 0:
+                                    break
+                                qty = int(leftover // p)
+                                if qty > 0:
+                                    holdings[sym] = qty
+                                    holdings_buy_price[sym] = float(p)
+                                    buy_block.append((sym, qty, float(p)))
+                                    leftover -= qty * p
                         for sym, qty, px in buy_block:
                             rank = int(snap.loc[sym, "rank"]) if "rank" in snap.columns else None
                             add_trade_row(buy_d, sym, "BUY_REENTER", qty, px, rank)
@@ -1136,16 +1163,34 @@ def ultra_backtest_v2_fastest_fixed_v3(
                     ranked_syms = sl_snap.index.tolist()  # already sorted by rank ascending
                     candidates = [s for s in ranked_syms if s not in holdings and s not in stopped_syms][: len(stopped_syms)]
                     if candidates and cash > 0:
-                        alloc = cash / len(candidates)
+                        # See BUY_REENTER above: Pass 1 fixed-slot, Pass 2 (REUSE only)
+                        # backfills Pass-1-skipped candidates from the pooled leftover.
+                        fixed_alloc = cash / len(candidates)
                         buy_block = []
+                        skipped = []
+                        leftover = 0.0
                         for sym in candidates:
                             p = fast_price(sym, sl_buy_d)
                             if p and p > 0:
-                                qty = int(alloc // p)
+                                qty = int(fixed_alloc // p)
                                 if qty > 0:
                                     holdings[sym] = qty
                                     holdings_buy_price[sym] = float(p)
                                     buy_block.append((sym, qty, float(p)))
+                                    leftover += fixed_alloc - qty * p
+                                else:
+                                    skipped.append((sym, p))
+                                    leftover += fixed_alloc
+                        if REUSE_LEFTOVER_CASH_STATUS:
+                            for sym, p in skipped:
+                                if leftover <= 0:
+                                    break
+                                qty = int(leftover // p)
+                                if qty > 0:
+                                    holdings[sym] = qty
+                                    holdings_buy_price[sym] = float(p)
+                                    buy_block.append((sym, qty, float(p)))
+                                    leftover -= qty * p
                         for sym, qty, px in buy_block:
                             rank = int(sl_snap.loc[sym, "rank"]) if "rank" in sl_snap.columns else None
                             add_trade_row(sl_buy_d, sym, "BUY_STOPLOSS_REENTRY", qty, px, rank)
@@ -1205,16 +1250,34 @@ def ultra_backtest_v2_fastest_fixed_v3(
             if remaining_slots > 0:
                 candidates = [s for s in top_syms if s not in holdings][:remaining_slots]
                 if candidates and cash > 0:
-                    alloc = cash / len(candidates)
+                    # See BUY_REENTER above: Pass 1 fixed-slot, Pass 2 (REUSE only)
+                    # backfills Pass-1-skipped candidates from the pooled leftover.
+                    fixed_alloc = cash / len(candidates)
                     buy_block = []
+                    skipped = []
+                    leftover = 0.0
                     for sym in candidates:
                         p = fast_price(sym, buy_d)
                         if p and p > 0:
-                            qty = int(alloc // p)
+                            qty = int(fixed_alloc // p)
                             if qty > 0:
                                 holdings[sym] = qty
                                 holdings_buy_price[sym] = float(p)
                                 buy_block.append((sym, qty, float(p)))
+                                leftover += fixed_alloc - qty * p
+                            else:
+                                skipped.append((sym, p))
+                                leftover += fixed_alloc
+                    if REUSE_LEFTOVER_CASH_STATUS:
+                        for sym, p in skipped:
+                            if leftover <= 0:
+                                break
+                            qty = int(leftover // p)
+                            if qty > 0:
+                                holdings[sym] = qty
+                                holdings_buy_price[sym] = float(p)
+                                buy_block.append((sym, qty, float(p)))
+                                leftover -= qty * p
                     for sym, qty, px in buy_block:
                         rank = int(snap.loc[sym, "rank"]) if "rank" in snap.columns else None
                         add_trade_row(buy_d, sym, "BUY_REBALANCE", qty, px, rank)

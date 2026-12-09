@@ -2028,7 +2028,10 @@ async def _live_collector_market_hours_schedule() -> None:
 
 
 _SCANNER_SNAPSHOT_IST = timezone(timedelta(hours=5, minutes=30))
-_SCANNER_SNAPSHOT_HOUR_IST = 15  # 15:50 IST — 20 min after NSE close, settlement tick has landed by then
+# 16:50 IST — after NSE's closing session (15:40-16:00), so the quote's last price is the day's
+# close. Source: Angel One market quotes when configured (scanner.service); the 19:00 bhavcopy
+# run then overwrites the same rows with NSE's official file.
+_SCANNER_SNAPSHOT_HOUR_IST = 16
 _SCANNER_SNAPSHOT_MINUTE_IST = 50
 
 
@@ -2083,6 +2086,112 @@ async def _auto_daily_scanner_snapshot():
                     log.exception("[SCANNER SNAPSHOT] parquet re-export failed")
             # Past-due guard: a slow/failed run above shouldn't make the next
             # target-time computation immediately re-fire for the same day.
+            await asyncio.sleep(60)
+
+    asyncio.create_task(_loop())
+
+
+_BHAVCOPY_SYNC_START_HHMM = (19, 0)    # NSE publishes bhavcopy ~18:00-19:00 IST
+_BHAVCOPY_SYNC_GIVE_UP_HHMM = (22, 0)  # stop retrying today's file after this
+_BHAVCOPY_SYNC_RETRY_SECONDS = 30 * 60
+_BHAVCOPY_SYNC_CATCHUP_DAYS = 7
+
+
+@app.on_event("startup")
+async def _auto_daily_bhavcopy_sync():
+    """
+    Pulls NSE's end-of-day bhavcopy into scanner_stock_historical_data /
+    scanner_index_historical_data every trading day — the broker-free
+    replacement for hitting /scanner/sync_historical_data by hand. Each run
+    covers the last _BHAVCOPY_SYNC_CATCHUP_DAYS days, not just today, so a
+    day missed while this process was down fills itself in on the next run
+    (rows are upserted, so re-covering a synced day is harmless). If today's
+    file isn't up yet it retries every 30 min until 22:00 IST.
+    """
+    import asyncio
+
+    async def _loop():
+        from scanner.service import sync_scanner_historical_data
+        from features.mongo_data import MongoData
+
+        while True:
+            now = datetime.now(_SCANNER_SNAPSHOT_IST)
+            target = now.replace(hour=_BHAVCOPY_SYNC_START_HHMM[0], minute=_BHAVCOPY_SYNC_START_HHMM[1], second=0, microsecond=0)
+            if target <= now:
+                target += timedelta(days=1)
+
+            db = MongoData()
+            try:
+                holidays_col = db._db['market_holidays']
+                while target.weekday() >= 5 or holidays_col.find_one({'date': target.strftime('%Y-%m-%d')}):
+                    target += timedelta(days=1)
+            except Exception:
+                log.exception("[BHAVCOPY SYNC] holiday lookup failed — keeping originally computed run time")
+            finally:
+                db.close()
+
+            await asyncio.sleep(max(1.0, (target - datetime.now(_SCANNER_SNAPSHOT_IST)).total_seconds()))
+
+            today = target.strftime('%Y-%m-%d')
+            start = (target - timedelta(days=_BHAVCOPY_SYNC_CATCHUP_DAYS)).strftime('%Y-%m-%d')
+            give_up = target.replace(hour=_BHAVCOPY_SYNC_GIVE_UP_HHMM[0], minute=_BHAVCOPY_SYNC_GIVE_UP_HHMM[1])
+            while True:
+                try:
+                    result = await asyncio.to_thread(sync_scanner_historical_data, start, today, False, "bhavcopy")
+                    pending = today in (result.get("dates_not_published") or [])
+                    log.info(
+                        "[BHAVCOPY SYNC] %s→%s stocks=%s indexes=%s not_published=%s",
+                        start, today, result.get("stocks_processed"), result.get("indexes_processed"),
+                        result.get("dates_not_published"),
+                    )
+                except ValueError as exc:
+                    # Most likely a manual /scanner/sync_historical_data run holding the lock.
+                    log.warning("[BHAVCOPY SYNC] run skipped: %s", exc)
+                    pending = True
+                except Exception:
+                    log.exception("[BHAVCOPY SYNC] run failed")
+                    pending = True
+                if not pending or datetime.now(_SCANNER_SNAPSHOT_IST) + timedelta(seconds=_BHAVCOPY_SYNC_RETRY_SECONDS) > give_up:
+                    break
+                await asyncio.sleep(_BHAVCOPY_SYNC_RETRY_SECONDS)
+
+            # SENSEX (BSE) isn't in NSE's bhavcopy — fill it from Angel One SmartAPI.
+            try:
+                from scanner.service import sync_sensex_from_angelone
+                sensex_result = await asyncio.to_thread(sync_sensex_from_angelone, start, today)
+                log.info("[BHAVCOPY SYNC] SENSEX from Angel One: %s", sensex_result)
+            except Exception:
+                log.exception("[BHAVCOPY SYNC] SENSEX sync failed")
+
+            # Corporate actions that went ex today (split/bonus/rights/demerger): adjust the
+            # stock's earlier rows onto the new basis, then re-export parquet for backtests.
+            try:
+                from scanner.corporate_actions import run_corporate_action_cycle
+                ca_db = MongoData()
+                try:
+                    ca_result = await asyncio.to_thread(
+                        run_corporate_action_cycle, ca_db._db, target.date(), False,
+                        lambda msg: log.info(msg),
+                    )
+                finally:
+                    ca_db.close()
+                log.info(
+                    "[CORP ACTION] applied=%s waiting=%s review=%s upcoming=%s",
+                    ca_result.get("applied"), ca_result.get("waiting_for_data"),
+                    ca_result.get("needs_review"), len(ca_result.get("upcoming") or []),
+                )
+            except Exception:
+                log.exception("[CORP ACTION] daily adjustment failed")
+
+            # Backtests read parquet, not Mongo: re-export after every bhavcopy run (new day's rows
+            # and any corporate-action adjustment), not only when the 16:50 snapshot job runs.
+            try:
+                from export_historical_parquet import export_all
+                parquet_result = await asyncio.to_thread(export_all)
+                log.info("[BHAVCOPY SYNC] parquet re-export completed: %s", parquet_result)
+            except Exception:
+                log.exception("[BHAVCOPY SYNC] parquet re-export failed")
+
             await asyncio.sleep(60)
 
     asyncio.create_task(_loop())

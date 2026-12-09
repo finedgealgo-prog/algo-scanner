@@ -35,6 +35,9 @@ from common.historical_data import (
     fetch_kite_daily_candles as _fetch_kite_daily_candles,
     fetch_kite_intraday_candles as _fetch_kite_intraday_candles,
 )
+from scanner.bhavcopy import fetch_cm_bhavcopy, fetch_index_bhavcopy
+from scanner import angelone as _angelone
+from scanner.corporate_actions import adjustment_multiplier
 
 DEFAULT_FORMULA = "((70% * 6 Month Volatility) + (20% * 3 Month Performance) + (10% * 1 Year Performance)) / 3 Month Volatility"
 LOOKBACK_DAYS = 500
@@ -148,6 +151,38 @@ DEFAULT_SCANNER_INDEXES: list[dict[str, Any]] = [
     {"lookup_symbol": "INDIA_VIX", "raw_symbol": "INDIA VIX", "normalized_symbol": "india_vix", "fetch_mode": "token"},
 ]
 
+# Scanner index i_symbol (normalized_symbol) → "Index Name" in NSE's
+# ind_close_all_*.csv, uppercased. ETF rows (gold_bees, nifty_bees, ...) aren't
+# here — they're looked up by ticker in the CM bhavcopy instead.
+BHAVCOPY_INDEX_NAMES: dict[str, str] = {
+    "nifty_50": "NIFTY 50",
+    "nifty_next_50": "NIFTY NEXT 50",
+    "nifty_100": "NIFTY 100",
+    "nifty_200": "NIFTY 200",
+    "nifty_500": "NIFTY 500",
+    "nifty_midcap_50": "NIFTY MIDCAP 50",
+    "nifty_midcap_100": "NIFTY MIDCAP 100",
+    "nifty_midcap_150": "NIFTY MIDCAP 150",
+    "nifty_smallcap_50": "NIFTY SMALLCAP 50",
+    "nifty_smallcap_100": "NIFTY SMALLCAP 100",
+    "nifty_smallcap_250": "NIFTY SMALLCAP 250",
+    "nifty_large_midcap_250": "NIFTY LARGEMIDCAP 250",
+    "nifty_microcap_50": "NIFTY MICROCAP 250",
+    "nifty_total_market": "NIFTY TOTAL MARKET",
+    "nifty_bank": "NIFTY BANK",
+    "nifty_fin_service": "NIFTY FINANCIAL SERVICES",
+    "nifty_mid_select": "NIFTY MIDCAP SELECT",
+    "india_vix": "INDIA VIX",
+}
+
+# scanner_stocks_list symbol → current NSE ticker, for companies NSE renamed
+# after the list was built (same ISIN in old vs new bhavcopy).
+BHAVCOPY_SYMBOL_ALIASES: dict[str, str] = {
+    "HEG": "HEGAM",
+    "ICICIPRULI": "ICICILIFE",
+    "MAHSCOOTER": "BAJAJNIV",   # NSE rename, Oct 2026 (same ISIN INE288A)
+}
+
 NSE_MARKET_HOLIDAYS: dict[int, list[dict[str, str]]] = {
     2026: [
         {"date": "2026-01-26", "description": "Republic Day"},
@@ -177,6 +212,7 @@ _historical_sync_running = False
 _historical_sync_thread: threading.Thread | None = None
 _historical_sync_last_result: dict[str, Any] | None = None
 _historical_sync_lock = threading.Lock()
+HISTORICAL_SYNC_SOURCES = ("bhavcopy", "broker", "angelone", "angelone_web")
 
 
 def _coerce_score_date(raw_value: Any) -> datetime:
@@ -279,10 +315,12 @@ def get_scanner_historical_sync_status() -> dict[str, Any]:
     }
 
 
-def _scanner_historical_sync_worker(start_date: str, end_date: str, use_universe_list: bool = False) -> None:
+def _scanner_historical_sync_worker(
+    start_date: str, end_date: str, use_universe_list: bool = False, source: str = "bhavcopy"
+) -> None:
     global _historical_sync_last_result, _historical_sync_thread
     try:
-        result = sync_scanner_historical_data(start_date, end_date, use_universe_list=use_universe_list)
+        result = sync_scanner_historical_data(start_date, end_date, use_universe_list=use_universe_list, source=source)
         _historical_sync_last_result = result
     except Exception as exc:
         _historical_sync_last_result = {
@@ -299,8 +337,11 @@ def start_scanner_historical_data_sync(
     start_date: str,
     end_date: str,
     use_universe_list: bool = False,
+    source: str = "bhavcopy",
 ) -> dict[str, Any]:
     global _historical_sync_thread, _historical_sync_last_result
+    if source not in HISTORICAL_SYNC_SOURCES:
+        raise ValueError(f"source must be one of {', '.join(HISTORICAL_SYNC_SOURCES)}.")
     with _historical_sync_lock:
         if _historical_sync_running or (_historical_sync_thread and _historical_sync_thread.is_alive()):
             raise ValueError("Historical sync is already running.")
@@ -312,11 +353,12 @@ def start_scanner_historical_data_sync(
             "start_date": start_date,
             "end_date": end_date,
             "source": source_label,
+            "data_source": source,
             "started_at": datetime.utcnow().isoformat(),
         }
         _historical_sync_thread = threading.Thread(
             target=_scanner_historical_sync_worker,
-            args=(start_date, end_date, use_universe_list),
+            args=(start_date, end_date, use_universe_list, source),
             daemon=True,
             name="scanner-historical-sync",
         )
@@ -328,6 +370,7 @@ def start_scanner_historical_data_sync(
         "start_date": start_date,
         "end_date": end_date,
         "source": source_label,
+        "data_source": source,
         "running": True,
     }
 
@@ -590,6 +633,7 @@ def _load_scanner_index_master(db, nse_instrument_map: dict[str, dict[str, Any]]
             {
                 "_id": 0, "filter_symbol": 1, "name": 1, "symbol": 1, "tradingsymbol": 1,
                 "normalized_symbol": 1, "fetch_mode": 1, "dhan_security_id": 1, "dhan_segment": 1,
+                "is_bees": 1, "angelone_token": 1, "angelone_exchange": 1,
             },
         )
     )
@@ -620,6 +664,10 @@ def _load_scanner_index_master(db, nse_instrument_map: dict[str, dict[str, Any]]
             "fetch_mode": fetch_mode,
             "dhan_security_id": str(row.get("dhan_security_id") or "").strip(),
             "dhan_segment": str(row.get("dhan_segment") or "").strip().upper(),
+            "name": str(row.get("name") or "").strip(),
+            "is_bees": bool(row.get("is_bees")),
+            "angelone_token": str(row.get("angelone_token") or "").strip(),
+            "angelone_exchange": str(row.get("angelone_exchange") or "").strip().upper(),
         }
 
     for default_index in DEFAULT_SCANNER_INDEXES:
@@ -1268,11 +1316,240 @@ def sync_scanner_daily_market_snapshot() -> dict[str, Any]:
         raise
 
 
+_ANGEL_SNAPSHOT_EARLIEST_IST = (15, 31)  # NSE closes 15:30; before this the quote is intraday, not the day's close
+
+
+def _angel_quote_date(item: dict[str, Any], field: str) -> str:
+    """YYYY-MM-DD of an Angel quote time field ("09-Dec-2026 15:29:59"); "" when absent or the
+    1970 placeholder Angel sends for indexes (which have no trades)."""
+    raw = str(item.get(field) or "").strip()
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            day = datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+        return "" if day.year < 2000 else day.strftime("%Y-%m-%d")
+    return ""
+
+
+def _sync_scanner_daily_snapshot_from_angelone(
+    db, started_at: datetime, *, dry_run: bool = False, now_override: datetime | None = None,
+) -> dict[str, Any]:
+    """Today's daily candle for every stock and index from Angel One market quotes (FULL mode,
+    50 instruments per call, so the whole list takes about a minute).
+
+    Written exactly like the NSE bhavcopy sync (_sync_scanner_historical_from_bhavcopy): same
+    (h_symbol, ch_timestamp) / (i_symbol, ih_timestamp) keys, same fields, same split/bonus
+    adjustment — so the 19:00 bhavcopy run later overwrites these rows with NSE's official
+    figures instead of adding new ones. Safety checks:
+      • refuses to run before 15:31 IST (the price would be intraday, not the close);
+      • a stock whose last trade is not today (suspended / no trade) is skipped, never stamped
+        with today's date;
+      • a candle with a zero/negative price or high/low not enclosing open/close is skipped.
+    dry_run / now_override are for checking: build the rows without writing, as of another time.
+    """
+    from scanner.angelone import fetch_angelone_quotes
+
+    now_ist = now_override.astimezone(_IST) if now_override else datetime.now(_IST)
+    if (now_ist.hour, now_ist.minute) < _ANGEL_SNAPSHOT_EARLIEST_IST:
+        raise ValueError(
+            f"Daily snapshot runs after NSE close (from {_ANGEL_SNAPSHOT_EARLIEST_IST[0]}:{_ANGEL_SNAPSHOT_EARLIEST_IST[1]:02d} IST); "
+            f"it is {now_ist:%H:%M} IST now, so prices would be intraday."
+        )
+    today = now_ist.strftime("%Y-%m-%d")
+    prev_day = (now_ist.date() - timedelta(days=1)).isoformat()
+    print(f"✅ Angel One snapshot for {today}", flush=True)
+
+    # instruments ---------------------------------------------------------------
+    stock_rows = [
+        r for r in db[STOCKS_COLLECTION].find(
+            {}, {"_id": 0, "symbol": 1, "tradingsymbol": 1, "series": 1, "kite_token": 1, "token": 1,
+                 "tokens": 1, "instrument_token": 1, "exchange_token": 1, "code": 1, "angelone_symbol_id": 1},
+        )
+        if str(r.get("series") or "").strip().lower() != "index"
+    ]
+    stock_by_token: dict[str, dict[str, Any]] = {}
+    stock_no_angel_id: list[str] = []
+    for r in stock_rows:
+        sym, kite_tok = _resolve_stock_kite_token(r)
+        angel_id = str(r.get("angelone_symbol_id") or "").strip()
+        if not sym:
+            continue
+        if not angel_id.isdigit():
+            stock_no_angel_id.append(sym)
+            continue
+        stock_by_token[angel_id] = {"symbol": sym, "token": kite_tok, "angel_id": angel_id}
+
+    index_master = _load_scanner_index_master(db, {})
+    index_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    index_no_angel_token: list[str] = []
+    for row in index_master.values():
+        ex, tok = row.get("angelone_exchange") or "", row.get("angelone_token") or ""
+        if not ex or not tok:
+            index_no_angel_token.append(row["normalized_symbol"])
+            continue
+        index_by_key[(ex, tok)] = row
+    print(f"✅ Instruments: stocks={len(stock_by_token)} indexes={len(index_by_key)}", flush=True)
+
+    # quotes ----------------------------------------------------------------------
+    request: dict[str, list[str]] = {"NSE": list(stock_by_token)}
+    for (ex, tok) in index_by_key:
+        request.setdefault(ex, []).append(tok)
+    quotes = fetch_angelone_quotes(db, request, mode="FULL")
+    print(f"✅ Angel One quotes received: {len(quotes)}", flush=True)
+
+    def _candle(item: dict[str, Any]) -> tuple[float, float, float, float, float, float] | None:
+        try:
+            o, h, l, c = (float(item.get(k) or 0) for k in ("open", "high", "low", "ltp"))
+            pc = float(item.get("close") or 0)
+            v = float(item.get("tradeVolume") or 0)
+        except (TypeError, ValueError):
+            return None
+        if min(o, h, l, c) <= 0 or h + 1e-6 < max(o, c, l) or l - 1e-6 > min(o, c, h):
+            return None
+        return o, h, l, c, pc, v
+
+    adj_cache: dict = {}
+    stock_ops: list[UpdateOne] = []
+    stock_missing: list[str] = []
+    stock_not_traded: list[str] = []
+    stock_invalid: list[str] = []
+    for angel_id, meta in stock_by_token.items():
+        sym = meta["symbol"]
+        item = quotes.get(("NSE", angel_id))
+        if not item:
+            stock_missing.append(sym)
+            continue
+        if _angel_quote_date(item, "exchTradeTime") != today:
+            stock_not_traded.append(sym)
+            continue
+        candle = _candle(item)
+        if not candle:
+            stock_invalid.append(sym)
+            continue
+        o, h, l, c, pc, v = candle
+        mult = adjustment_multiplier(db, sym, today, adj_cache)
+        prev_mult = adjustment_multiplier(db, sym, prev_day, adj_cache)
+        stock_ops.append(UpdateOne(
+            {"h_symbol": sym, "ch_timestamp": today},
+            {"$set": {
+                "h_symbol": sym,
+                "token": meta["token"],
+                "angelone_symbol_id": angel_id,
+                "ch_timestamp": today,
+                "ch_series": "EQ",
+                "ch_opening_price": round(o * mult, 2),
+                "ch_high_price": round(h * mult, 2),
+                "ch_low_price": round(l * mult, 2),
+                "ch_closing_price": round(c * mult, 2),
+                "ch_volume": int(round(v / mult)) if mult else int(v),
+                "ch_previous_cls_price": round(pc * prev_mult, 2) if pc > 0 else None,
+            }},
+            upsert=True,
+        ))
+
+    index_ops: list[UpdateOne] = []
+    index_missing: list[str] = []
+    index_not_traded: list[str] = []
+    index_invalid: list[str] = []
+    # Indexes carry no trade time, only the feed time (which ticks even before the open), so they
+    # are only written when the stocks show that today really was a trading session.
+    session_today = bool(stock_ops)
+    for key, row in index_by_key.items():
+        sym = row["normalized_symbol"]
+        item = quotes.get(key)
+        if not item:
+            index_missing.append(sym)
+            continue
+        quote_day = _angel_quote_date(item, "exchTradeTime") or _angel_quote_date(item, "exchFeedTime")
+        if not session_today or quote_day != today:
+            index_not_traded.append(sym)
+            continue
+        candle = _candle(item)
+        if not candle:
+            index_invalid.append(sym)
+            continue
+        o, h, l, c, pc, v = candle
+        prev_close = pc or c
+        index_ops.append(UpdateOne(
+            {"i_symbol": sym, "ih_timestamp": today},
+            {"$set": {
+                "i_symbol": sym,
+                "index_symbol": row.get("raw_symbol") or sym,
+                "ih_timestamp": today,
+                "i_open_price": round(o, 2),
+                "i_high_price": round(h, 2),
+                "i_low_price": round(l, 2),
+                "i_close_price": round(c, 2),
+                "i_volume": int(v),
+                "i_previous_close": round(prev_close, 2),
+                "i_ch": round((c - prev_close) / prev_close * 100.0, 2) if prev_close > 0 else 0.0,
+            }},
+            upsert=True,
+        ))
+
+    if dry_run:
+        return {"date": today, "stock_ops": stock_ops, "index_ops": index_ops, "stock_missing": stock_missing,
+                "stock_not_traded": stock_not_traded, "stock_invalid": stock_invalid, "stock_no_angel_id": stock_no_angel_id,
+                "index_missing": index_missing, "index_not_traded": index_not_traded, "index_invalid": index_invalid,
+                "index_no_angel_token": index_no_angel_token}
+
+    # rows written = new (upserted) + already there for today (matched, updated or unchanged)
+    stock_done = index_done = 0
+    if stock_ops:
+        res = db[HISTORY_COLLECTION].bulk_write(stock_ops, ordered=False)
+        stock_done = int(res.upserted_count or 0) + int(res.matched_count or 0)
+    if index_ops:
+        res = db[INDEX_HISTORY_COLLECTION].bulk_write(index_ops, ordered=False)
+        index_done = int(res.upserted_count or 0) + int(res.matched_count or 0)
+
+    elapsed = round((datetime.now(timezone.utc) - started_at).total_seconds(), 2)
+    print(f"🎉 Angel One snapshot {today}: stocks={stock_done} indexes={index_done} elapsed={elapsed}s", flush=True)
+
+    problems = {
+        "stocks: no quote": stock_missing, "stocks: not traded today": stock_not_traded,
+        "stocks: bad candle": stock_invalid, "stocks: no angelone_symbol_id": stock_no_angel_id,
+        "indexes: no quote": index_missing, "indexes: not traded today": index_not_traded,
+        "indexes: bad candle": index_invalid, "indexes: no Angel token (bhavcopy fills them)": index_no_angel_token,
+    }
+    detail = "\n".join(f"{k}: {len(v)} ({', '.join(v[:15])}{' …' if len(v) > 15 else ''})" for k, v in problems.items() if v)
+    _notify_scanner_daily_snapshot_telegram(
+        f"{'SUCCESS' if not (stock_missing or stock_invalid or index_missing or index_invalid) else 'PARTIAL'} — "
+        f"scanner daily snapshot from Angel One ({today})\n"
+        f"stocks: {stock_done}/{len(stock_by_token)} written\nindexes: {index_done}/{len(index_by_key)} written\n"
+        f"elapsed={elapsed}s" + (f"\n{detail}" if detail else "")
+    )
+    return {
+        "status": "success",
+        "source": "angelone",
+        "message": "Scanner daily market snapshot synced from Angel One.",
+        "date": today,
+        "stock_instruments": len(stock_by_token),
+        "index_instruments": len(index_by_key),
+        "stock_quotes": sum(1 for k in quotes if k[0] == "NSE" and k[1] in stock_by_token),
+        "stock_upserts": stock_done,
+        "index_upserts": index_done,
+        "stock_missing_quotes": stock_missing,
+        "stock_not_traded_today": stock_not_traded,
+        "stock_invalid_candles": stock_invalid,
+        "stock_without_angelone_id": stock_no_angel_id,
+        "index_missing_quotes": index_missing,
+        "index_not_traded_today": index_not_traded,
+        "index_invalid_candles": index_invalid,
+        "index_without_angel_token": index_no_angel_token,
+        "elapsed_seconds": elapsed,
+    }
+
+
 def _sync_scanner_daily_market_snapshot_impl() -> dict[str, Any]:
     started_at = datetime.now(timezone.utc)
     print(f"\n🕒 Starting scanner daily market snapshot — {started_at.strftime('%Y-%m-%d %H:%M:%S')} UTC", flush=True)
 
     db = MongoData()._db
+    # Angel One whenever its credentials are set up (TOTP login: no daily token to renew);
+    # Dhan / Kite below only as the fallback.
+    if db["kite_market_config"].find_one({"broker": "angelone", "api_key": {"$nin": [None, ""]}}, {"_id": 1}):
+        return _sync_scanner_daily_snapshot_from_angelone(db, started_at)
     broker = _get_active_broker()
 
     if broker == "dhan":
@@ -1743,11 +2020,170 @@ def sync_market_holidays(year: int | None = None) -> dict[str, Any]:
     }
 
 
+def _sync_scanner_historical_from_bhavcopy(
+    db,
+    target_dates: set[str],
+    stock_rows: list[dict[str, Any]],
+    index_rows: dict[str, dict[str, Any]],
+    from_dt: datetime,
+    to_dt: datetime,
+    progress_print,
+) -> dict[str, Any]:
+    """Two NSE downloads per trading day (CM + index file) instead of one
+    broker call per symbol. Rows are upserted on (symbol, date) — bhavcopy is
+    NSE's official close, so it overwrites whatever an earlier broker-based
+    run or the 16:50 snapshot wrote for that day, and re-running a range is
+    harmless.
+    """
+    stock_collection = db[HISTORY_COLLECTION]
+    index_collection = db[INDEX_HISTORY_COLLECTION]
+
+    stock_symbols_written: set[str] = set()
+    index_symbols_written: set[str] = set()
+    adj_cache: dict = {}   # symbol -> applied corporate-action factors, loaded once per run
+    stock_inserted = stock_updated = index_inserted = index_updated = 0
+    missing: dict[str, str] = {}
+    dates_missing: list[str] = []
+    stop_reason = ""
+
+    for day_no, date_str in enumerate(sorted(target_dates), start=1):
+        if _historical_sync_stop_requested:
+            stop_reason = "Stopped by user request."
+            progress_print("\n🛑 Stop requested. Ending sync before remaining dates.")
+            break
+
+        progress_print(f"\n[{day_no}/{len(target_dates)}] 📅 {date_str}")
+        day = datetime.strptime(date_str, "%Y-%m-%d").date()
+        prev_day_str = (day - timedelta(days=1)).isoformat()
+        stocks = fetch_cm_bhavcopy(day)
+        indices = fetch_index_bhavcopy(day)
+        if stocks is None and indices is None:
+            dates_missing.append(date_str)
+            progress_print("   ⏭️ Bhavcopy not published (yet) for this date")
+            continue
+        stocks = stocks or {}
+        indices = indices or {}
+
+        stock_ops: list[UpdateOne] = []
+        for row in stock_rows:
+            symbol, token = _resolve_stock_kite_token(row)
+            if not symbol:
+                continue
+            candle = stocks.get(symbol) or stocks.get(BHAVCOPY_SYMBOL_ALIASES.get(symbol, ""))
+            if not candle or candle["close"] <= 0:
+                missing.setdefault(symbol, "not_in_cm_bhavcopy")
+                continue
+            # History is kept split/bonus/rights/demerger adjusted (scanner/corporate_actions.py).
+            # Bhavcopy is the actual traded price, so a day that is before an applied
+            # corporate action has to be written on the adjusted basis, or this re-sync of the
+            # last few days would undo the adjustment.
+            mult = adjustment_multiplier(db, symbol, date_str, adj_cache)
+            prev_mult = adjustment_multiplier(db, symbol, prev_day_str, adj_cache)
+            stock_ops.append(UpdateOne(
+                {"h_symbol": symbol, "ch_timestamp": date_str},
+                {"$set": {
+                    "h_symbol": symbol,
+                    "token": token,
+                    "ch_timestamp": date_str,
+                    "ch_series": candle["series"],
+                    "ch_opening_price": round(candle["open"] * mult, 2),
+                    "ch_high_price": round(candle["high"] * mult, 2),
+                    "ch_low_price": round(candle["low"] * mult, 2),
+                    "ch_closing_price": round(candle["close"] * mult, 2),
+                    "ch_volume": int(round(candle["volume"] / mult)) if mult else candle["volume"],
+                    "ch_previous_cls_price": round(candle["prev_close"] * prev_mult, 2) if candle["prev_close"] else None,
+                }},
+                upsert=True,
+            ))
+            stock_symbols_written.add(symbol)
+
+        index_ops: list[UpdateOne] = []
+        for kite_key, index_row in index_rows.items():
+            normalized_symbol = str(index_row["normalized_symbol"]).strip()
+            raw_symbol = str(index_row.get("raw_symbol") or "").strip()
+            nse_name = BHAVCOPY_INDEX_NAMES.get(normalized_symbol)
+            if nse_name:
+                candle = indices.get(nse_name)
+            else:
+                ticker = raw_symbol.upper().removesuffix("-EQ")
+                candle = stocks.get(ticker) or stocks.get(kite_key)
+            if not candle or candle["close"] <= 0:
+                missing.setdefault(kite_key, "not_in_index_bhavcopy" if nse_name else "no_bhavcopy_mapping")
+                continue
+            prev_close = candle["prev_close"] or candle["close"]
+            change_pct = round(((candle["close"] - prev_close) / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
+            index_ops.append(UpdateOne(
+                {"i_symbol": normalized_symbol, "ih_timestamp": date_str},
+                {"$set": {
+                    "i_symbol": normalized_symbol,
+                    "index_symbol": raw_symbol,
+                    "ih_timestamp": date_str,
+                    "i_open_price": candle["open"],
+                    "i_high_price": candle["high"],
+                    "i_low_price": candle["low"],
+                    "i_close_price": candle["close"],
+                    "i_volume": candle["volume"],
+                    "i_previous_close": prev_close,
+                    "i_ch": change_pct,
+                }},
+                upsert=True,
+            ))
+            index_symbols_written.add(normalized_symbol)
+
+        if stock_ops:
+            res = stock_collection.bulk_write(stock_ops, ordered=False)
+            stock_inserted += res.upserted_count
+            stock_updated += res.modified_count
+        if index_ops:
+            res = index_collection.bulk_write(index_ops, ordered=False)
+            index_inserted += res.upserted_count
+            index_updated += res.modified_count
+        progress_print(f"   ✅ {len(stock_ops)} stocks, {len(index_ops)} indexes written")
+
+    # Only report symbols that never got a row — not ones absent for a single day.
+    written = stock_symbols_written | {k for k, r in index_rows.items() if r["normalized_symbol"] in index_symbols_written}
+    skipped = [{"symbol": sym, "reason": reason} for sym, reason in sorted(missing.items()) if sym not in written]
+
+    if stop_reason:
+        progress_print("\n🛑 Scanner historical data sync stopped.")
+    else:
+        progress_print("\n🎉 Scanner historical data sync (bhavcopy) completed.")
+    progress_print(f"   Trading days : {len(target_dates)} (not published: {len(dates_missing)})")
+    progress_print(f"   Indexes      : {len(index_symbols_written)} | inserted {index_inserted}, updated {index_updated}")
+    progress_print(f"   Stocks       : {len(stock_symbols_written)} | inserted {stock_inserted}, updated {stock_updated}")
+    progress_print(f"   Skipped      : {len(skipped)} {[s['symbol'] for s in skipped][:20]}")
+
+    return {
+        "status": "success",
+        "message": "Historical sync stopped by user." if stop_reason else "Historical sync completed.",
+        "data_source": "bhavcopy",
+        "stopped": bool(stop_reason),
+        "start_date": from_dt.strftime("%Y-%m-%d"),
+        "end_date": to_dt.strftime("%Y-%m-%d"),
+        "trading_days": sorted(target_dates),
+        "dates_not_published": dates_missing,
+        "stocks_processed": len(stock_symbols_written),
+        "stock_records_inserted": stock_inserted,
+        "stock_records_updated": stock_updated,
+        "stocks_skipped_existing": 0,
+        "indexes_processed": len(index_symbols_written),
+        "index_records_inserted": index_inserted,
+        "index_records_updated": index_updated,
+        "indexes_skipped_existing": 0,
+        "skipped": skipped,
+    }
+
+
 def sync_scanner_historical_data(
     start_date: str,
     end_date: str,
     use_universe_list: bool = False,
+    source: str = "bhavcopy",
 ) -> dict[str, Any]:
+    """source="bhavcopy" (default) reads NSE's daily bhavcopy files — no
+    broker credentials needed; source="broker" keeps the original per-symbol
+    Kite/Dhan candle fetch for whichever broker kite_market_config enables.
+    """
     def progress_print(message: str = "") -> None:
         print(message, flush=True)
     global _historical_sync_running, _historical_sync_stop_requested
@@ -1765,10 +2201,30 @@ def sync_scanner_historical_data(
 
     try:
         db = MongoData()._db
-        broker = _get_active_broker()
+        # source=broker used to mean "whichever of Kite/Dhan is enabled"; Dhan is
+        # being dropped (paid), so once an angelone doc exists in
+        # kite_market_config the broker path fetches from Angel One instead.
+        # angelone_web: stocks from the angelone.in chart API (no SmartAPI rate
+        # limits), indexes still from SmartAPI — so it is the angelone broker path.
+        angel_web = source == "angelone_web"
+        if source in ("bhavcopy", "angelone"):
+            broker = source
+        elif angel_web:
+            broker = "angelone"
+        elif db["kite_market_config"].find_one({"broker": "angelone"}, {"_id": 1}):
+            broker = "angelone"
+        else:
+            broker = _get_active_broker()
         kite = None
+        angel = None
         dhan_access_token = ""
-        if broker == "dhan":
+        if broker == "bhavcopy":
+            progress_print("📥 Source: NSE bhavcopy (no broker login needed)")
+        elif broker == "angelone":
+            progress_print("🔐 Logging in to Angel One (TOTP)...")
+            angel = _angelone.build_angelone_client(db)
+            progress_print("✅ Angel One client ready.")
+        elif broker == "dhan":
             progress_print("🔐 Loading Dhan credentials...")
             _, dhan_access_token = _load_dhan_credentials()
             if not dhan_access_token:
@@ -1809,7 +2265,7 @@ def sync_scanner_historical_data(
             "_id": 0, "symbol": 1, "tradingsymbol": 1, "name": 1, "series": 1,
             "kite_token": 1, "token": 1, "tokens": 1,
             "instrument_token": 1, "exchange_token": 1, "code": 1,
-            "dhan_security_id": 1,
+            "dhan_security_id": 1, "angelone_symbol_id": 1,
         }
 
         if use_universe_list:
@@ -1843,7 +2299,7 @@ def sync_scanner_historical_data(
         else:
             progress_print("📂 Source: scanner_stocks_list")
             rows = list(db[STOCKS_COLLECTION].find({}, stock_fields))
-        nse_instrument_map = {} if broker == "dhan" else _load_kite_nse_instrument_map(kite)
+        nse_instrument_map = {} if broker in ("dhan", "bhavcopy", "angelone") else _load_kite_nse_instrument_map(kite)
         index_rows = _load_scanner_index_master(db, nse_instrument_map)
 
         stock_rows: list[dict[str, Any]] = []
@@ -1852,6 +2308,11 @@ def sync_scanner_historical_data(
 
         total_items = len(stock_rows) + len(index_rows)
         progress_print(f"📦 Total symbols to process: {total_items} ({len(stock_rows)} stocks, {len(index_rows)} indexes)")
+
+        if broker == "bhavcopy":
+            return _sync_scanner_historical_from_bhavcopy(
+                db, target_dates, stock_rows, index_rows, from_dt, to_dt, progress_print
+            )
 
         stock_collection = db[HISTORY_COLLECTION]
         index_collection = db[INDEX_HISTORY_COLLECTION]
@@ -1925,7 +2386,32 @@ def sync_scanner_historical_data(
                 progress_print(f"   ⏭️ Skipped: data already exists for this date range")
                 continue
 
-            if broker == "dhan":
+            if broker == "angelone":
+                angel_exchange, angel_token = index_row.get("angelone_exchange") or "", index_row.get("angelone_token") or ""
+                if not angel_token or not angel_exchange:
+                    angel_exchange, angel_token = _angelone.resolve_index_instrument(index_row)
+                if not angel_token:
+                    skipped.append({"symbol": kite_key, "reason": "missing_angelone_index_token"})
+                    progress_print(f"   ⚠️ Skipped: {kite_key} not found in Angel One scrip master")
+                    continue
+                all_candles = []
+                current_from = fetch_start_base
+                while current_from <= to_dt:
+                    current_to = min(current_from + timedelta(days=_angelone.ANGEL_DAILY_CHUNK_DAYS), to_dt)
+                    try:
+                        all_candles.extend(_angelone.fetch_angelone_daily_candles(
+                            angel, angel_exchange, angel_token, current_from, current_to
+                        ))
+                        auth_validated = True
+                    except ValueError:
+                        raise
+                    except Exception as exc:
+                        skipped.append({"symbol": kite_key, "reason": f"angelone_error:{exc}"})
+                        progress_print(f"   ⚠️ Angel One fetch error: {exc}")
+                        all_candles = []
+                        break
+                    current_from = current_to + timedelta(days=1)
+            elif broker == "dhan":
                 dhan_security_id = str(index_row.get("dhan_security_id") or "").strip()
                 dhan_segment = str(index_row.get("dhan_segment") or "").strip().upper()
                 is_dhan_index = dhan_segment == "IDX_I"
@@ -2024,7 +2510,14 @@ def sync_scanner_historical_data(
                     stop_reason = "Stopped by user request during stock processing."
                     progress_print("\n🛑 Stop requested. Ending sync before remaining symbols.")
                     break
-                if broker == "dhan":
+                if broker == "angelone":
+                    symbol = str(row.get("symbol") or row.get("tradingsymbol") or "").strip().upper()
+                    # Saved per stock by sync_angelone_tokens; master lookup only for rows not yet mapped.
+                    token = str(row.get("angelone_symbol_id") or "").strip() or _angelone.resolve_stock(
+                        symbol, str(row.get("exchange_token") or row.get("dhan_security_id") or "")
+                    )[0]
+                    dhan_nse_id = ""
+                elif broker == "dhan":
                     symbol, dhan_nse_id = _resolve_stock_dhan_security_id(row)
                     token = dhan_nse_id
                 else:
@@ -2036,7 +2529,7 @@ def sync_scanner_historical_data(
                     company = company_name_map.get(symbol, "")
                     universes = universe_membership.get(symbol, [])
                     universe_str = ", ".join(universes) if universes else "not in any universe"
-                    token_field = "dhan_security_id" if broker == "dhan" else "kite_token"
+                    token_field = {"dhan": "dhan_security_id", "angelone": "angelone_symbol_id"}.get(broker, "kite_token")
                     skipped.append({
                         "symbol": symbol or "-",
                         "reason": f"missing_{token_field}",
@@ -2058,7 +2551,23 @@ def sync_scanner_historical_data(
                 all_candles: list[dict[str, Any]] = []
                 current_from = fetch_start_base
                 while current_from <= to_dt:
-                    if broker == "dhan":
+                    if broker == "angelone":
+                        chunk_days = 365 if angel_web else _angelone.ANGEL_DAILY_CHUNK_DAYS
+                        current_to = min(current_from + timedelta(days=chunk_days), to_dt)
+                        try:
+                            if angel_web:
+                                all_candles.extend(_angelone.fetch_angelone_web_daily_candles(token, current_from, current_to))
+                            else:
+                                all_candles.extend(_angelone.fetch_angelone_daily_candles(angel, "NSE", token, current_from, current_to))
+                            auth_validated = True
+                        except ValueError:
+                            raise
+                        except Exception as exc:
+                            skipped.append({"symbol": symbol, "reason": f"angelone_error:{exc}"})
+                            progress_print(f"   ⚠️ Angel One fetch error: {exc}")
+                            all_candles = []
+                            break
+                    elif broker == "dhan":
                         current_to = min(current_from + timedelta(days=DHAN_HISTORICAL_CHUNK_DAYS), to_dt)
                         if not dhan_nse_id:
                             skipped.append({"symbol": symbol, "reason": "missing_dhan_nse_security_id"})
@@ -2094,7 +2603,13 @@ def sync_scanner_historical_data(
                     progress_print("   ⏭️ No candles fetched")
                     continue
 
-                docs = _transform_scanner_stock_candles(symbol, token, all_candles, target_dates)
+                if broker == "angelone":
+                    # "token" stays the Kite token like every other row; the Angel id gets its own field.
+                    docs = _transform_scanner_stock_candles(symbol, _resolve_stock_kite_token(row)[1], all_candles, target_dates)
+                    for doc in docs:
+                        doc["angelone_symbol_id"] = token
+                else:
+                    docs = _transform_scanner_stock_candles(symbol, token, all_candles, target_dates)
                 if not docs:
                     progress_print("   ⏭️ No valid trading-day records to insert")
                     continue
@@ -2108,7 +2623,7 @@ def sync_scanner_historical_data(
                 )
 
         if not auth_validated and (stock_rows or index_rows):
-            broker_label = "Dhan" if broker == "dhan" else "Kite"
+            broker_label = {"dhan": "Dhan", "angelone": "Angel One"}.get(broker, "Kite")
             progress_print(f"   ❌ Invalid {broker_label} access token.")
             raise ValueError(f"Invalid {broker_label} access token.")
 
@@ -3956,6 +4471,7 @@ def _build_investment_payload_from_scores(
     score_data: list[dict[str, Any]],
     total_capital: float | None = None,
     top_n: int | None = None,
+    reuse_leftover_cash: bool = False,
 ) -> list[dict[str, Any]]:
     if not score_data:
         return []
@@ -3979,21 +4495,33 @@ def _build_investment_payload_from_scores(
     rows_df["last_price"] = pd.to_numeric(rows_df["last_price"], errors="coerce").fillna(0.0)
     rows_df["score"] = pd.to_numeric(rows_df["score"], errors="coerce").fillna(0.0)
 
-    investment_rows, _summary = _build_portfolio(rows_df, resolved_total_capital, resolved_top_n)
+    investment_rows, _summary = _build_portfolio(rows_df, resolved_total_capital, resolved_top_n, reuse_leftover_cash)
     return investment_rows
 
 
-def _build_portfolio(score_rows: pd.DataFrame, total_capital: float, top_n: int) -> tuple[list[dict[str, Any]], dict[str, float]]:
+def _build_portfolio(
+    score_rows: pd.DataFrame, total_capital: float, top_n: int, reuse_leftover_cash: bool = False
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
     top_n = max(1, int(top_n or 1))
     equal_investment = float(total_capital) / float(top_n)
     portfolio_rows: list[dict[str, Any]] = []
     used_capital = 0.0
 
+    # Pass 1: every rank gets the same fixed total_capital/top_n slot — same
+    # as reuse_leftover_cash off. A rank too expensive for its own slot
+    # (qty=0) is tracked by index in `skipped_idx`, not bought yet.
+    skipped_idx: list[int] = []
+    leftover = 0.0
     for row in score_rows.sort_values("rank").head(top_n).to_dict(orient="records"):
         last_price = float(row.get("last_price") or 0.0)
         qty = int(equal_investment // last_price) if last_price > 0 else 0
         amount = round(qty * last_price, 2)
         used_capital += amount
+        if qty == 0:
+            skipped_idx.append(len(portfolio_rows))
+            leftover += equal_investment
+        else:
+            leftover += equal_investment - amount
         portfolio_rows.append(
             {
                 **row,
@@ -4002,6 +4530,27 @@ def _build_portfolio(score_rows: pd.DataFrame, total_capital: float, top_n: int)
                 "Investment": round(equal_investment, 2),
             }
         )
+
+    # Pass 2 (reuse_leftover_cash only): spend the pooled leftover buying the
+    # ranks Pass 1 skipped, in rank order — e.g. one rank priced above its
+    # own slot (skipped) can still get bought once enough other slots'
+    # unused cash has pooled up. Every already-bought rank's qty/amount is
+    # left untouched.
+    if reuse_leftover_cash:
+        for idx in skipped_idx:
+            if leftover <= 0:
+                break
+            row = portfolio_rows[idx]
+            last_price = float(row.get("last_price") or 0.0)
+            if last_price <= 0:
+                continue
+            qty = int(leftover // last_price)
+            if qty > 0:
+                amount = round(qty * last_price, 2)
+                used_capital += amount
+                leftover -= amount
+                row["qty"] = qty
+                row["amount"] = amount
 
     portfolio_rows = _attach_kite_tokens(portfolio_rows)
 
@@ -4024,6 +4573,7 @@ def generate_stock_scores(payload: dict[str, Any]) -> dict[str, Any]:
     max_price = payload.get("max_price")
     top_n = int(payload.get("top_n", 12) or 12)
     total_capital = float(payload.get("total_capital", 1_000_000) or 1_000_000)
+    reuse_leftover_cash = bool(payload.get("reuse_leftover_cash", False))
     formula = str(payload.get("formula") or DEFAULT_FORMULA)
     score_date = _coerce_score_date(payload.get("score_date"))
     if pd.isna(score_date):
@@ -4114,7 +4664,7 @@ def generate_stock_scores(payload: dict[str, Any]) -> dict[str, Any]:
 
     snapshot = latest[ordered_columns].replace([np.inf, -np.inf], np.nan).fillna(0.0).round(6)
     snapshot_rows = _attach_kite_tokens(snapshot.to_dict(orient="records"))
-    investment_portfolio, summary = _build_portfolio(pd.DataFrame(snapshot_rows), total_capital, top_n)
+    investment_portfolio, summary = _build_portfolio(pd.DataFrame(snapshot_rows), total_capital, top_n, reuse_leftover_cash)
 
     return {
         "status": "success",
@@ -4792,6 +5342,7 @@ def generate_combained_stock_scores(payload: dict[str, Any]) -> dict[str, Any]:
         "total_capital": payload.get("total_capital_1", payload.get("total_capital", 1_000_000)),
         "score_date": payload.get("score_date_1", payload.get("score_date")),
         "formula": payload.get("formula_1"),
+        "reuse_leftover_cash": payload.get("reuse_leftover_cash", False),
     }
     second = generate_stock_scores(second_payload)
     if second.get("status") != "success":
@@ -4819,6 +5370,16 @@ def _fetch_live_ltp_map(stocks: list[dict[str, Any]]) -> dict[str, float]:
         return {}
 
     db = MongoData()._db
+
+    # Angel One first (TOTP login, no daily token to renew) whenever its credentials are set up in
+    # kite_market_config {broker: "angelone"}; otherwise the active feed broker as before.
+    if db["kite_market_config"].find_one({"broker": "angelone", "api_key": {"$nin": [None, ""]}}, {"_id": 1}):
+        from scanner.angelone import fetch_angelone_ltp_map
+        try:
+            return fetch_angelone_ltp_map(db, symbols, STOCKS_COLLECTION)
+        except ValueError as exc:
+            raise ValueError(f"{exc}. Could not fetch live prices from Angel One for the portfolio.") from exc
+
     broker = _get_active_broker()
 
     if broker == "dhan":
@@ -5101,6 +5662,7 @@ def update_portfolio_investments(
     score_data: list[dict[str, Any]] | None = None,
     total_capital: float | None = None,
     top_n: int | None = None,
+    reuse_leftover_cash: bool = False,
 ) -> dict[str, Any]:
     payload_rows = list(invest_stock_data or [])
     if not payload_rows and score_data:
@@ -5109,6 +5671,7 @@ def update_portfolio_investments(
             score_data,
             total_capital=total_capital,
             top_n=top_n,
+            reuse_leftover_cash=reuse_leftover_cash,
         )
     if not payload_rows:
         raise ValueError("invest_stock_data or score_data is required.")
@@ -5447,6 +6010,12 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     stoploss_percent = float(stoploss_percent) if stoploss_percent not in (None, "") else None
     stoploss_rebalance_timing = str(payload.get("stoploss_rebalance_timing", "same_day"))
 
+    # Off by default (unchecked) — preserves every existing strategy's original
+    # fixed cash/len(candidates) slot sizing. Checked = a candidate too
+    # expensive for its own slot rolls that slot's leftover cash into the
+    # remaining buy candidates instead of leaving it idle.
+    reuse_leftover_cash_status = bool(payload.get("reuse_leftover_cash", False))
+
     print(f"\n=== Scanner Backtest Configuration ===")
     print(f"Strategy: {strategy_name} | Indexes: {indexes} | Capital: {capital:,.0f}")
     print(f"Entry: {entry_rank} | Exit: {exit_rank} | {rebalance_frequency} day={rebalance_day}")
@@ -5504,6 +6073,7 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         STOPLOSS_STATUS=stoploss_status,
         STOPLOSS_PERCENT=stoploss_percent,
         STOPLOSS_BUY_TIMING=stoploss_rebalance_timing,
+        REUSE_LEFTOVER_CASH_STATUS=reuse_leftover_cash_status,
     )
 
     # Serialize closed_trades_df — convert Timestamps to ISO strings for JSON safety
@@ -5515,38 +6085,50 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
                 ct[col] = ct[col].apply(lambda v: v.strftime("%Y-%m-%d") if pd.notna(v) and hasattr(v, "strftime") else (str(v) if pd.notna(v) else None))
         closed_trades_json = ct.to_dict(orient="records")
 
-    # Build flat regime events rows for Excel
-    regime_excel_rows = []
-    for ev in (regime_events or []):
-        base = {
-            "Signal Date": ev.get("signal_date", ""),
-            "Signal": ev.get("signal", ""),
-            "Trade Date": ev.get("sell_date", ev.get("buy_date", "")),
-        }
-        if ev.get("signal") == "Sell":
-            for s in ev.get("stocks_sold", []):
-                regime_excel_rows.append({**base, "Action": s.get("action", "SELL_SIGNAL"), "Symbol": s["symbol"], "Qty": s["qty"], "Price": s["price"], "Rank": s.get("rank", "")})
-            for s in ev.get("stocks_skipped", []):
-                regime_excel_rows.append({**base, "Action": "SKIPPED_NO_PRICE", "Symbol": s["symbol"], "Qty": "", "Price": "", "Rank": ""})
-            g = ev.get("gold_bought")
-            if g:
-                regime_excel_rows.append({**base, "Action": "BUY_GOLDBEES", "Symbol": "gold_bees", "Qty": g["qty"], "Price": g["price"], "Rank": ""})
-        else:
-            g = ev.get("gold_sold")
-            if g:
-                regime_excel_rows.append({**base, "Action": "SELL_GOLDBEES", "Symbol": "gold_bees", "Qty": g["qty"], "Price": g["price"], "Rank": ""})
-            for s in ev.get("stocks_bought", []):
-                regime_excel_rows.append({**base, "Action": s.get("action", "BUY_REENTER"), "Symbol": s["symbol"], "Qty": s["qty"], "Price": s["price"], "Rank": s.get("rank", "")})
+    # Regime events Excel export disabled: it wrote regime_events_XXXX.xlsx to disk on every backtest
+    # and the files piled up. The frontend builds the report download from the API response instead.
+    # # Build flat regime events rows for Excel
+    # regime_excel_rows = []
+    # for ev in (regime_events or []):
+    #     base = {
+    #         "Signal Date": ev.get("signal_date", ""),
+    #         "Signal": ev.get("signal", ""),
+    #         "Trade Date": ev.get("sell_date", ev.get("buy_date", "")),
+    #     }
+    #     if ev.get("signal") == "Sell":
+    #         for s in ev.get("stocks_sold", []):
+    #             regime_excel_rows.append({**base, "Action": s.get("action", "SELL_SIGNAL"), "Symbol": s["symbol"], "Qty": s["qty"], "Price": s["price"], "Rank": s.get("rank", "")})
+    #         for s in ev.get("stocks_skipped", []):
+    #             regime_excel_rows.append({**base, "Action": "SKIPPED_NO_PRICE", "Symbol": s["symbol"], "Qty": "", "Price": "", "Rank": ""})
+    #         g = ev.get("gold_bought")
+    #         if g:
+    #             regime_excel_rows.append({**base, "Action": "BUY_GOLDBEES", "Symbol": "gold_bees", "Qty": g["qty"], "Price": g["price"], "Rank": ""})
+    #     else:
+    #         g = ev.get("gold_sold")
+    #         if g:
+    #             regime_excel_rows.append({**base, "Action": "SELL_GOLDBEES", "Symbol": "gold_bees", "Qty": g["qty"], "Price": g["price"], "Rank": ""})
+    #         for s in ev.get("stocks_bought", []):
+    #             regime_excel_rows.append({**base, "Action": s.get("action", "BUY_REENTER"), "Symbol": s["symbol"], "Qty": s["qty"], "Price": s["price"], "Rank": s.get("rank", "")})
 
-    if regime_excel_rows:
-        import random
-        df_regime = pd.DataFrame(regime_excel_rows)
-        out_path = f"regime_events_{random.randint(1000, 9999)}.xlsx"
-        df_regime.to_excel(out_path, index=False)
-        print(f"📁 Regime Events Excel → {out_path}")
+    # if regime_excel_rows:
+    #     import random
+    #     df_regime = pd.DataFrame(regime_excel_rows)
+    #     out_path = f"regime_events_{random.randint(1000, 9999)}.xlsx"
+    #     df_regime.to_excel(out_path, index=False)
+    #     print(f"📁 Regime Events Excel → {out_path}")
+
+    # Benchmark line: the regime-filter index unless the user picked another one. Only the
+    # reported "index" series changes — trading, regime signals and rebalance dates are untouched.
+    benchmark_index = str(payload.get("benchmark_index") or regime_filter_indexes).strip() or regime_filter_indexes
+    if benchmark_index != regime_filter_indexes:
+        equity_curve_json = _rebase_benchmark_series(equity_curve_json, benchmark_index, start_dt, end_dt)
+    daily_equity_json = _daily_equity_with_benchmark(eq_df, benchmark_index, start_dt, end_dt)
 
     return {
         "status": "success",
+        "benchmark_index": benchmark_index,
+        # every trading day: portfolio value + benchmark close (equity_curve_json is month-end only)
+        "daily_equity_json": daily_equity_json,
         "metrics": metrics,
         "monthly_roi": monthly_json,
         "equity_curve_json": equity_curve_json,
@@ -6889,3 +7471,218 @@ def run_backtest_from_file_inputs(files: list[dict[str, Any]]) -> dict[str, Any]
         "reports": reports,
         "combined_report": combined_report,
     }
+
+
+def _fill_missing_fields(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """Update pipeline: insert the doc if the (symbol, date) row is new; on an
+    existing row only fill fields that are absent/null (e.g. ch_volume), never
+    overwrite a value already there (bhavcopy's official prev close etc.)."""
+    return [{"$set": {k: {"$ifNull": [f"${k}", {"$literal": v}]} for k, v in doc.items()}}]
+
+
+def import_angelone_history(start_date: str, end_date: str, progress_print=print) -> dict[str, Any]:
+    """Bulk backfill from Angel One: stocks from the angelone.in web chart API
+    (by scanner_stocks_list.angelone_symbol_id), indexes/BEES from SmartAPI.
+
+    Unlike the broker branch of sync_scanner_historical_data — which skips any
+    symbol that already has *some* rows in the range — this upserts every
+    (symbol, date), so a long range fills gaps and never creates duplicates.
+    Existing rows keep every value they already have; only null/missing fields are filled.
+    """
+    from pymongo import UpdateOne
+
+    from_dt = _parse_ymd_date(start_date, field_name="start_date")
+    to_dt = _parse_ymd_date(end_date, field_name="end_date")
+    if from_dt > to_dt:
+        raise ValueError("start_date cannot be after end_date.")
+
+    db = MongoData()._db
+    holidays = _load_market_holiday_dates()
+    target_dates: set[str] = set()
+    day = from_dt
+    while day <= to_dt:
+        ds = day.strftime("%Y-%m-%d")
+        if day.weekday() < 5 and ds not in holidays:
+            target_dates.add(ds)
+        day += timedelta(days=1)
+    fetch_from = from_dt - timedelta(days=HISTORICAL_LOOKBACK_BUFFER_DAYS)  # for previous close
+
+    stock_coll = db[HISTORY_COLLECTION]
+    index_coll = db[INDEX_HISTORY_COLLECTION]
+    stocks = list(db[STOCKS_COLLECTION].find(
+        {"angelone_symbol_id": {"$exists": True, "$ne": ""}},
+        {"_id": 0, "symbol": 1, "tradingsymbol": 1, "kite_token": 1, "token": 1, "instrument_token": 1,
+         "exchange_token": 1, "angelone_symbol_id": 1},
+    ))
+    progress_print(f"📅 {start_date} → {end_date}: {len(target_dates)} trading days, {len(stocks)} stocks")
+
+    stock_inserted = stock_updated = 0
+    failed: list[dict[str, str]] = []
+    corporate_action_skips: list[dict[str, Any]] = []
+    for n, row in enumerate(stocks, 1):
+        symbol, kite_token = _resolve_stock_kite_token(row)
+        try:
+            candles: list[dict[str, Any]] = []
+            chunk_from = fetch_from
+            while chunk_from <= to_dt:
+                chunk_to = min(chunk_from + timedelta(days=400), to_dt)
+                candles.extend(_angelone.fetch_angelone_web_daily_candles(row["angelone_symbol_id"], chunk_from, chunk_to))
+                chunk_from = chunk_to + timedelta(days=1)
+        except ValueError:
+            raise  # token expired — every later call would fail too
+        except Exception as exc:
+            failed.append({"symbol": symbol, "reason": str(exc)[:200]})
+            progress_print(f"[{n}/{len(stocks)}] ⚠️ {symbol}: {exc}")
+            continue
+        seen: set[str] = set()
+        candles = [c for c in candles if not (c["date"] in seen or seen.add(c["date"]))]  # chunk-edge dupes
+        docs = _transform_scanner_stock_candles(symbol, kite_token, candles, target_dates)
+        # Angel's chart bars are split/bonus-adjusted; stored rows are actual
+        # (bhavcopy) prices. Where they disagree a corporate action happened
+        # later, so Angel's bars up to that date are on a different price
+        # scale — don't drop them into gaps between unadjusted rows.
+        ohlc = ("ch_opening_price", "ch_high_price", "ch_low_price", "ch_closing_price")
+        stored = {
+            r["ch_timestamp"]: r
+            for r in stock_coll.find(
+                {"h_symbol": symbol, "ch_timestamp": {"$gte": start_date, "$lte": end_date}},
+                {"_id": 0, "ch_timestamp": 1, **{f: 1 for f in ohlc}},
+            )
+        }
+
+        def _differs(doc: dict[str, Any]) -> bool:
+            row_ = stored[doc["ch_timestamp"]]
+            return any(
+                abs(_safe_float(doc[f]) - _safe_float(row_.get(f))) > max(0.05, 0.001 * abs(_safe_float(row_.get(f))))
+                for f in ohlc if row_.get(f) is not None
+            )
+
+        adjusted_upto = max(
+            (d["ch_timestamp"] for d in docs if d["ch_timestamp"] in stored and _differs(d)),
+            default="",
+        )
+        if adjusted_upto:
+            dropped = sum(1 for d in docs if d["ch_timestamp"] <= adjusted_upto and d["ch_timestamp"] not in stored)
+            docs = [d for d in docs if d["ch_timestamp"] > adjusted_upto]
+            corporate_action_skips.append({"symbol": symbol, "adjusted_upto": adjusted_upto, "gap_days_skipped": dropped})
+            progress_print(f"[{n}/{len(stocks)}] ℹ️ {symbol}: Angel prices adjusted up to {adjusted_upto} — only newer days used")
+        for doc in docs:
+            doc["angelone_symbol_id"] = row["angelone_symbol_id"]
+        if docs:
+            res = stock_coll.bulk_write([
+                UpdateOne({"h_symbol": symbol, "ch_timestamp": d["ch_timestamp"]},
+                          _fill_missing_fields(d), upsert=True)
+                for d in docs
+            ], ordered=False)
+            stock_inserted += res.upserted_count
+            stock_updated += res.modified_count
+        if n % 50 == 0:
+            progress_print(f"[{n}/{len(stocks)}] stocks — inserted {stock_inserted}, updated {stock_updated}, failed {len(failed)}")
+
+    index_inserted = index_updated = 0
+    index_rows = _load_scanner_index_master(db, {})
+    angel = _angelone.build_angelone_client(db)
+    for key, irow in sorted(index_rows.items()):
+        exchange, token = irow.get("angelone_exchange") or "", irow.get("angelone_token") or ""
+        if not token or not exchange:
+            exchange, token = _angelone.resolve_index_instrument(irow)
+        if not token:
+            failed.append({"symbol": key, "reason": "no_angelone_index_token"})
+            continue
+        try:
+            candles = _angelone.fetch_angelone_daily_candles(angel, exchange, token, fetch_from, to_dt)
+        except Exception as exc:
+            failed.append({"symbol": key, "reason": str(exc)[:200]})
+            progress_print(f"⚠️ index {key}: {exc}")
+            continue
+        docs = _transform_scanner_index_candles(irow["normalized_symbol"], str(irow["raw_symbol"]), candles, target_dates)
+        if docs:
+            res = index_coll.bulk_write([
+                UpdateOne({"i_symbol": d["i_symbol"], "ih_timestamp": d["ih_timestamp"]},
+                          _fill_missing_fields(d), upsert=True)
+                for d in docs
+            ], ordered=False)
+            index_inserted += res.upserted_count
+            index_updated += res.modified_count
+    progress_print(f"📉 indexes — inserted {index_inserted}, updated {index_updated}")
+
+    return {
+        "status": "success",
+        "start_date": start_date,
+        "end_date": end_date,
+        "trading_days": len(target_dates),
+        "stocks": len(stocks),
+        "stock_records_inserted": stock_inserted,
+        "stock_records_updated": stock_updated,
+        "index_records_inserted": index_inserted,
+        "index_records_updated": index_updated,
+        "corporate_action_skips": corporate_action_skips,
+        "failed": failed,
+    }
+
+
+
+def sync_sensex_from_angelone(start_date: str, end_date: str) -> dict[str, Any]:
+    """SENSEX is a BSE index, so NSE's index bhavcopy never has it; fill its daily rows
+    from Angel One SmartAPI (only missing (symbol, date) rows are inserted)."""
+    from pymongo import UpdateOne
+
+    db = MongoData()._db
+    coll = db[INDEX_HISTORY_COLLECTION]
+    from_dt = _parse_ymd_date(start_date, field_name="start_date") - timedelta(days=10)
+    to_dt = _parse_ymd_date(end_date, field_name="end_date")
+    smart = _angelone.build_angelone_client(db)
+    candles = _angelone.fetch_angelone_daily_candles(smart, "BSE", "99919000", from_dt, to_dt)
+    ops = []
+    prev_close = None
+    for c in sorted(candles, key=lambda x: x["date"]):
+        close = float(c["close"])
+        if c["date"] >= start_date:
+            if prev_close is None:
+                prev_row = coll.find_one({"i_symbol": "sensex", "ih_timestamp": {"$lt": c["date"]}}, sort=[("ih_timestamp", -1)])
+                prev_close = float(prev_row["i_close_price"]) if prev_row else close
+            ops.append(UpdateOne({"i_symbol": "sensex", "ih_timestamp": c["date"]}, {"$setOnInsert": {
+                "i_symbol": "sensex", "index_symbol": "SENSEX", "ih_timestamp": c["date"],
+                "i_open_price": float(c["open"]), "i_high_price": float(c["high"]), "i_low_price": float(c["low"]),
+                "i_close_price": close, "i_volume": int(c.get("volume") or 0), "i_previous_close": prev_close,
+                "i_ch": round((close - prev_close) / prev_close * 100, 2) if prev_close else 0.0, "is_bees": False,
+            }}, upsert=True))
+        prev_close = close
+    inserted = coll.bulk_write(ops, ordered=False).upserted_count if ops else 0
+    return {"status": "success", "inserted": inserted, "days": len(ops)}
+
+
+def _daily_equity_with_benchmark(eq_df, benchmark_index: str, start_dt, end_dt) -> list[dict[str, Any]]:
+    """One row per trading day from the engine's equity series: {date, portfolio, index}, where
+    index is benchmark_index's close on that day (last close on or before it)."""
+    if eq_df is None or len(eq_df) == 0 or "date" not in eq_df or "value" not in eq_df:
+        return []
+    rows = []
+    for d, v in zip(pd.to_datetime(eq_df["date"], errors="coerce"), eq_df["value"]):
+        if pd.isna(d) or v is None or pd.isna(v):
+            continue
+        rows.append({"date": d.strftime("%Y-%m-%d"), "portfolio": round(float(v), 2)})
+    return _rebase_benchmark_series(rows, benchmark_index, start_dt, end_dt)
+
+
+def _rebase_benchmark_series(rows: list[dict[str, Any]], benchmark_index: str, start_dt, end_dt) -> list[dict[str, Any]]:
+    """Replace each row's "index" value with benchmark_index's close on that date (last close on
+    or before it). Rows keep their other fields; an unknown index leaves the rows unchanged."""
+    if not rows:
+        return rows
+    from scanner.backtest_engine import load_index_daily
+    df_b = load_index_daily(benchmark_index, start_dt - timedelta(days=15), end_dt)
+    if df_b is None or df_b.empty:
+        print(f"[benchmark] no data for {benchmark_index}; keeping the regime index as benchmark")
+        return rows
+    closes = df_b["i_close_price"].astype(float).sort_index()
+    out = []
+    for row in rows:
+        ts = pd.to_datetime(row.get("date"), errors="coerce")
+        new = dict(row)
+        if not pd.isna(ts):
+            prior = closes.loc[:ts.normalize()]
+            if not prior.empty:
+                new["index"] = round(float(prior.iloc[-1]), 2)
+        out.append(new)
+    return out

@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any, List, Optional, Union
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
@@ -73,6 +74,8 @@ class RunBacktestRequest(BaseModel):
     regime_filter: str = "supertrend_1_2_5"
     regime_filter_action: str = "go_cash"
     regime_filter_indexes: str = "nifty_500"
+    # index the equity curve is compared against; empty = the regime filter index
+    benchmark_index: str = ""
     uncorrelated_asset_status: bool = True
     uncorrelated_asset_type: str = "gold_bees"
     uncorrelated_asset_allocation: int = 100
@@ -84,6 +87,7 @@ class RunBacktestRequest(BaseModel):
     stoploss_status: bool = False
     stoploss_percent: Optional[float] = None
     stoploss_rebalance_timing: str = "same_day"
+    reuse_leftover_cash: bool = False
 
 
 class BeesRatioBacktestRequest(BaseModel):
@@ -118,6 +122,7 @@ class EodScoringRequest(BaseModel):
     score_date_1: Optional[str] = None
     formula_1: Optional[str] = None
     score_model: Optional[str] = "current"
+    reuse_leftover_cash: bool = False
 
 
 class UpdatePortfolioRequest(BaseModel):
@@ -126,6 +131,7 @@ class UpdatePortfolioRequest(BaseModel):
     score_data: Optional[list[dict[str, Any]]] = None
     total_capital: Optional[float] = None
     top_n: Optional[int] = None
+    reuse_leftover_cash: bool = False
 
 
 class SavePortfolioRequest(BaseModel):
@@ -136,6 +142,25 @@ class SavePortfolioRequest(BaseModel):
 @router.get("/indexes")
 async def scanner_indexes() -> dict[str, Any]:
     return {"status": "success", "items": get_indexes()}
+
+@router.get("/universes")
+async def scanner_universes() -> dict[str, Any]:
+    """Stock universes a backtest can run on: indices that have constituent history in
+    scanner_universe_stock_list (NSE broad-market indices), labelled from /indexes."""
+    from features.mongo_data import MongoData
+    db = MongoData()._db
+    available = set(db["scanner_universe_stock_list"].distinct("filter_symbol"))
+    labels = {str(i.get("value")): i.get("label") for i in get_indexes()}
+    items = [
+        {"label": labels.get(v) or v.replace("_", " ").upper(), "value": v}
+        for v in available
+    ]
+    order = ["nifty_50", "nifty_next_50", "nifty_100", "nifty_200", "nifty_500", "nifty_midcap_50",
+             "nifty_midcap_100", "nifty_midcap_150", "nifty_smallcap_50", "nifty_smallcap_100",
+             "nifty_smallcap_250", "nifty_large_midcap_250", "nifty_total_market"]
+    items.sort(key=lambda i: (order.index(i["value"]) if i["value"] in order else len(order), i["label"]))
+    return {"status": "success", "items": items}
+
 
 @router.get("/quotes")
 async def scanner_quotes(tokens: str = "", broker_id: str = Query(default="")) -> dict[str, Any]:
@@ -295,20 +320,45 @@ async def scanner_sync_market_holidays(
 async def scanner_sync_historical_data(
     start_date: str = Query(..., description="YYYY-MM-DD"),
     end_date: str = Query(..., description="YYYY-MM-DD"),
+    source: str = Query("bhavcopy", description="bhavcopy (NSE files, no login) | broker (Angel One if configured, else Kite/Dhan) | angelone | angelone_web"),
 ) -> dict[str, Any]:
     try:
-        return start_scanner_historical_data_sync(start_date, end_date)
+        return start_scanner_historical_data_sync(start_date, end_date, source=source)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/sync_corporate_actions")
+async def scanner_sync_corporate_actions() -> dict[str, Any]:
+    """Fetch NSE corporate actions, adjust history for the ones that went ex, re-export parquet.
+    Runs by itself after the daily bhavcopy sync; this is the manual trigger."""
+    from features.mongo_data import MongoData
+    from scanner.corporate_actions import run_corporate_action_cycle
+    try:
+        return await asyncio.to_thread(run_corporate_action_cycle, MongoData()._db)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/sync_angelone_tokens")
+async def scanner_sync_angelone_tokens() -> dict[str, Any]:
+    """Save Angel One tokens on scanner_stocks_list / scanner_index_stocks. Re-run after adding stocks."""
+    from features.mongo_data import MongoData
+    from scanner.angelone import sync_angelone_tokens
+    try:
+        return await asyncio.to_thread(sync_angelone_tokens, MongoData()._db)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.get("/sync_universe_historical_data")
 async def scanner_sync_universe_historical_data(
     start_date: str = Query(..., description="YYYY-MM-DD"),
     end_date: str = Query(..., description="YYYY-MM-DD"),
+    source: str = Query("bhavcopy", description="bhavcopy (NSE files, no login) | broker (Angel One if configured, else Kite/Dhan) | angelone | angelone_web"),
 ) -> dict[str, Any]:
     try:
-        return start_scanner_historical_data_sync(start_date, end_date, use_universe_list=True)
+        return start_scanner_historical_data_sync(start_date, end_date, use_universe_list=True, source=source)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -452,6 +502,7 @@ async def scanner_update_portfolio(body: UpdatePortfolioRequest) -> dict[str, An
             score_data=body.score_data,
             total_capital=body.total_capital,
             top_n=body.top_n,
+            reuse_leftover_cash=body.reuse_leftover_cash,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
