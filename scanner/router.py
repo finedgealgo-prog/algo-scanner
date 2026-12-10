@@ -1,7 +1,10 @@
 import asyncio
 from typing import Any, List, Optional, Union
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from features.auth import require_current_user
+
+from . import credits as scanner_credits
 from pydantic import BaseModel
 
 from .service import (
@@ -665,27 +668,42 @@ async def scanner_exit_goldbees(strategy_id: str) -> dict[str, Any]:
 
 
 @router.post("/run_backtest")
-async def scanner_run_backtest(body: RunBacktestRequest) -> dict[str, Any]:
+async def scanner_run_backtest(body: RunBacktestRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    ticket = scanner_credits.consume(user)  # 1 credit per backtest (429 when today's are used up)
     try:
         payload = body.model_dump()
         if payload.get("min_price") is None and payload.get("stock_price_min"):
             payload["min_price"] = payload["stock_price_min"]
         if payload.get("max_price") is None and payload.get("stock_price_max"):
             payload["max_price"] = payload["stock_price_max"]
-        return run_scanner_backtest(payload)
+        result = run_scanner_backtest(payload)
+        if isinstance(result, dict):
+            result["credits"] = scanner_credits.ticket_summary(ticket)
+        return result
     except ValueError as exc:
+        scanner_credits.refund(ticket)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HTTPException:
+        scanner_credits.refund(ticket)
+        raise
     except Exception as exc:
+        scanner_credits.refund(ticket)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.post("/bees_ratio_backtest")
-async def scanner_bees_ratio_backtest(body: BeesRatioBacktestRequest) -> dict[str, Any]:
+async def scanner_bees_ratio_backtest(body: BeesRatioBacktestRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    ticket = scanner_credits.consume(user)  # 1 credit per backtest (429 when today's are used up)
     try:
         return run_bees_ratio_backtest(body.model_dump())
     except ValueError as exc:
+        scanner_credits.refund(ticket)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HTTPException:
+        scanner_credits.refund(ticket)
+        raise
     except Exception as exc:
+        scanner_credits.refund(ticket)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
@@ -715,7 +733,9 @@ async def scanner_multi_strategy_reports(
 async def scanner_rerun_backtest_from_files(
     files: list[UploadFile] = File(...),
     strategy_names: list[str] = Form(...),
+    user: dict = Depends(require_current_user),
 ) -> dict[str, Any]:
+    ticket = scanner_credits.consume(user)  # 1 credit per backtest (429 when today's are used up)
     try:
         if len(files) != len(strategy_names):
             raise ValueError("Each uploaded file must have a matching strategy name.")
@@ -728,8 +748,13 @@ async def scanner_rerun_backtest_from_files(
             })
         return run_backtest_from_file_inputs(payload_files)
     except ValueError as exc:
+        scanner_credits.refund(ticket)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HTTPException:
+        scanner_credits.refund(ticket)
+        raise
     except Exception as exc:
+        scanner_credits.refund(ticket)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
@@ -747,13 +772,64 @@ async def scanner_parse_file_input(
 
 
 @router.post("/run_backtest_multi")
-async def scanner_run_backtest_multi(body: dict[str, Any]) -> dict[str, Any]:
+async def scanner_run_backtest_multi(body: dict[str, Any], user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    ticket = scanner_credits.consume(user)  # 1 credit per backtest (429 when today's are used up)
     try:
         strategies = body.get("strategies")
         if not isinstance(strategies, list) or not strategies:
             raise ValueError("strategies must be a non-empty array.")
         return run_multi_backtest_from_payloads(strategies)
     except ValueError as exc:
+        scanner_credits.refund(ticket)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HTTPException:
+        scanner_credits.refund(ticket)
+        raise
     except Exception as exc:
+        scanner_credits.refund(ticket)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+# ── finEdge Scanner access: daily backtest credits + investor switch (scanner/credits.py) ──
+
+class ScannerAccessSettingsRequest(BaseModel):
+    daily_credits: Optional[int] = None
+    investor_scanner_enabled: Optional[bool] = None
+
+
+class ScannerUserAccessRequest(BaseModel):
+    scanner_enabled: Optional[bool] = None
+    daily_credits: Optional[int] = None      # None = leave as is
+    clear_daily_credits: bool = False        # True = remove the user's own figure (global applies)
+
+
+@router.get("/access/me")
+def scanner_access_me(user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    """The caller's credits today and whether the scanner menu is on for them."""
+    return scanner_credits.status(user)
+
+
+@router.get("/access/settings")
+def scanner_access_settings(user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    scanner_credits.require_manager(user)
+    return scanner_credits.get_settings()
+
+
+@router.put("/access/settings")
+def scanner_access_settings_update(body: ScannerAccessSettingsRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    return scanner_credits.update_settings(user, body.daily_credits, body.investor_scanner_enabled)
+
+
+@router.get("/access/users")
+def scanner_access_users(user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    """Investors the caller manages (a sub-admin: the ones they created; an admin: all)."""
+    return scanner_credits.list_managed(user)
+
+
+@router.put("/access/users/{user_id}")
+def scanner_access_user_update(user_id: str, body: ScannerUserAccessRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    return scanner_credits.update_user(
+        user, user_id, body.scanner_enabled,
+        body.daily_credits if body.daily_credits is not None else ...,
+        clear_credits=body.clear_daily_credits,
+    )
