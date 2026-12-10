@@ -2079,11 +2079,13 @@ async def _auto_daily_scanner_snapshot():
                 log.exception("[SCANNER SNAPSHOT] auto run failed")
             else:
                 try:
-                    from export_historical_parquet import export_all
-                    parquet_result = await asyncio.to_thread(export_all)
-                    log.info("[SCANNER SNAPSHOT] parquet re-export completed: %s", parquet_result)
+                    from parquet_append import append_new_days
+                    parquet_result = await asyncio.to_thread(append_new_days)
+                    log.info("[SCANNER SNAPSHOT] parquet append completed: %s", parquet_result)
+                    print(f"📦 [SCANNER SNAPSHOT] parquet append completed: {parquet_result}", flush=True)
                 except Exception:
-                    log.exception("[SCANNER SNAPSHOT] parquet re-export failed")
+                    log.exception("[SCANNER SNAPSHOT] parquet append failed")
+                    print("❌ [SCANNER SNAPSHOT] parquet append failed — see traceback above", flush=True)
             # Past-due guard: a slow/failed run above shouldn't make the next
             # target-time computation immediately re-fire for the same day.
             await asyncio.sleep(60)
@@ -2183,14 +2185,17 @@ async def _auto_daily_bhavcopy_sync():
             except Exception:
                 log.exception("[CORP ACTION] daily adjustment failed")
 
-            # Backtests read parquet, not Mongo: re-export after every bhavcopy run (new day's rows
-            # and any corporate-action adjustment), not only when the 16:50 snapshot job runs.
+            # Backtests read parquet, not Mongo: append the new day's rows after every bhavcopy run too,
+            # not only when the 16:50 snapshot job runs. (Append only — a full re-export would overwrite
+            # the parquet's full history with Mongo's last few days.)
             try:
-                from export_historical_parquet import export_all
-                parquet_result = await asyncio.to_thread(export_all)
-                log.info("[BHAVCOPY SYNC] parquet re-export completed: %s", parquet_result)
+                from parquet_append import append_new_days
+                parquet_result = await asyncio.to_thread(append_new_days)
+                log.info("[BHAVCOPY SYNC] parquet append completed: %s", parquet_result)
+                print(f"📦 [BHAVCOPY SYNC] parquet append completed: {parquet_result}", flush=True)
             except Exception:
-                log.exception("[BHAVCOPY SYNC] parquet re-export failed")
+                log.exception("[BHAVCOPY SYNC] parquet append failed")
+                print("❌ [BHAVCOPY SYNC] parquet append failed — see traceback above", flush=True)
 
             await asyncio.sleep(60)
 
