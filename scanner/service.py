@@ -2919,7 +2919,7 @@ def _build_portfolio_snapshot(
             {
                 "strategy_id": snapshot["portfolio_id"],
                 "strategy_name": snapshot["portfolio_name"],
-                "total_stocks": len(investments),
+                "total_stocks": len([row for row in investments if int(row.get("position_status", 1) or 1) != SKIPPED_STATUS]),
                 "current_investment": snapshot["investment_value"],
                 "current_value": current_value,
                 "realized_returns_value": snapshot["realized_returns"],
@@ -3510,6 +3510,7 @@ _NSE_INDEX_CSV_URLS: dict[str, str] = {
     "nifty_smallcap_100":     "https://nsearchives.nseindia.com/content/indices/ind_niftysmallcap100list.csv",
     "nifty_smallcap_250":     "https://nsearchives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
     "nifty_large_midcap_250": "https://nsearchives.nseindia.com/content/indices/ind_niftylargemidcap250list.csv",
+    "nifty_total_market":     "https://nsearchives.nseindia.com/content/indices/ind_niftytotalmarket_list.csv",
 }
 
 
@@ -3668,6 +3669,34 @@ def get_kite_universe_stocks(filter_symbol: str) -> dict[str, Any]:
     }
 
 
+def _save_universe_period(collection: Any, filter_symbol: str, symbols: list[str], now: datetime) -> str:
+    """Records today's constituents without rewriting history: when the list changes, the running
+    period is closed yesterday and a new one starts today. Backtests read the old periods."""
+    today = now.strftime("%d-%m-%Y")
+    active = collection.find_one({"filter_symbol": filter_symbol, "universe_period_end_date": ""})
+    if active and sorted(active.get("stocks") or []) == sorted(symbols):
+        collection.update_one({"_id": active["_id"]}, {"$set": {"updated_at": now}})
+        return "no_change"
+    # a period that began today is only being corrected
+    if active and active.get("universe_period_start_date") == today:
+        collection.update_one({"_id": active["_id"]}, {"$set": {"stocks": symbols, "updated_at": now}})
+        return "updated"
+    if active:
+        yesterday = (now - timedelta(days=1)).strftime("%d-%m-%Y")
+        collection.update_one({"_id": active["_id"]},
+                              {"$set": {"universe_period_end_date": yesterday, "updated_at": now}})
+    collection.insert_one({
+        "universe_id": (active or {}).get("universe_id") or str(ObjectId()),
+        "filter_symbol": filter_symbol,
+        "stocks": symbols,
+        "universe_period_start_date": today if active else _INITIAL_START_DATE,
+        "universe_period_end_date": "",
+        "created_at": now,
+        "updated_at": now,
+    })
+    return "new_period" if active else "created"
+
+
 def _sync_one_universe(
     filter_symbol: str,
     nse_eq_map: dict[str, dict],
@@ -3692,7 +3721,9 @@ def _sync_one_universe(
     missing_token: list[str] = []
     final_symbols: list[str] = []
 
-    for symbol in sorted({s.strip().upper() for s in nse_symbols if s.strip()}):
+    # NSE lists a renamed company under its new ticker; our price history stays under the old one
+    our_symbol = {nse: ours for ours, nse in BHAVCOPY_SYMBOL_ALIASES.items()}
+    for symbol in sorted({our_symbol.get(s.strip().upper(), s.strip().upper()) for s in nse_symbols if s.strip()}):
         final_symbols.append(symbol)
         inst = nse_eq_map.get(symbol)
         kite_token = str(inst.get("instrument_token") or "").strip() if inst else ""
@@ -3718,24 +3749,7 @@ def _sync_one_universe(
             if not kite_token:
                 missing_token.append(symbol)
 
-    # Replace stocks array in scanner_universe_stock_list
-    universe_result = db[UNIVERSE_STOCK_LIST_COLLECTION].update_one(
-        {"filter_symbol": filter_symbol, "universe_period_end_date": ""},
-        {"$set": {"stocks": final_symbols, "updated_at": now}},
-    )
-    if universe_result.matched_count == 0:
-        db[UNIVERSE_STOCK_LIST_COLLECTION].insert_one({
-            "universe_id": str(ObjectId()),
-            "filter_symbol": filter_symbol,
-            "stocks": final_symbols,
-            "universe_period_start_date": _INITIAL_START_DATE,
-            "universe_period_end_date": "",
-            "created_at": now,
-            "updated_at": now,
-        })
-        universe_action = "created"
-    else:
-        universe_action = "updated"
+    universe_action = _save_universe_period(db[UNIVERSE_STOCK_LIST_COLLECTION], filter_symbol, final_symbols, now)
 
     return {
         "filter_symbol": filter_symbol,
@@ -4371,7 +4385,8 @@ def _load_meta(
     meta["universe"] = ",".join(sorted(index_names)) if index_names else ""
 
     meta = meta[meta["symbol"] != ""]
-    if sectors:
+    # every sector selected means the same as none: stocks without a sector stay in
+    if sectors and not {item["value"] for item in get_sectors()} <= set(sectors):
         meta = meta[meta["sector"].isin(sectors)]
     meta = meta.drop_duplicates(subset=["symbol"], keep="first").reset_index(drop=True)
     return meta[["symbol", "sector", "universe"]]
@@ -4664,6 +4679,10 @@ def generate_stock_scores(payload: dict[str, Any]) -> dict[str, Any]:
 
     snapshot = latest[ordered_columns].replace([np.inf, -np.inf], np.nan).fillna(0.0).round(6)
     snapshot_rows = _attach_kite_tokens(snapshot.to_dict(orient="records"))
+    company_names = _load_company_map([str(row.get("symbol") or "").strip() for row in snapshot_rows])
+    for row in snapshot_rows:
+        symbol = str(row.get("symbol") or "").strip()
+        row["company_name"] = company_names.get(symbol) or symbol
     investment_portfolio, summary = _build_portfolio(pd.DataFrame(snapshot_rows), total_capital, top_n, reuse_leftover_cash)
 
     return {
@@ -4812,6 +4831,7 @@ def get_portfolio_summary_page(
     portfolio_master_id: str = "",
     skip: int = 0,
     limit: int = 15,
+    owner_id: str | None = None,
 ) -> dict[str, Any]:
     """Fast, un-cached page of portfolio snapshots - only fetches investments/quotes
     for the requested page so the list can render immediately instead of waiting on
@@ -4819,7 +4839,10 @@ def get_portfolio_summary_page(
     normalized_id = str(portfolio_master_id or "").strip()
     portfolio_filter: dict[str, Any] = {}
     if normalized_id:
-        portfolio_filter["portfolio_id"] = normalized_id
+        # a parent portfolio also lists the strategies of its sub portfolios
+        portfolio_filter["portfolio_id"] = {"$in": _scanner_portfolio_tree_ids(normalized_id)}
+    if owner_id is not None:
+        portfolio_filter["owner_id"] = owner_id  # a user only sees the portfolios they added
 
     safe_skip = max(0, int(skip or 0))
     safe_limit = max(1, min(200, int(limit or 15)))
@@ -5110,11 +5133,8 @@ def get_portfolio_trend(strategy_id: str) -> dict[str, Any]:
     avg_losers_roi_percent = (sum(leg["roi_percent"] for leg in losses) / len(losses)) if losses else 0.0
     biggest_winner = max(wins, key=lambda leg: leg["roi_percent"]) if wins else None
     biggest_loser = min(losses, key=lambda leg: leg["roi_percent"]) if losses else None
-    risk_reward = (
-        (avg_winners_roi_percent * (win_rate_percent / 100.0)) / (abs(avg_losers_roi_percent) * (1 - win_rate_percent / 100.0))
-        if losses and 0 < win_rate_percent < 100
-        else None
-    )
+    # how much a winning trade makes on average for every 1 a losing trade loses
+    risk_reward = (avg_winners_roi_percent / abs(avg_losers_roi_percent)) if wins and losses and avg_losers_roi_percent else None
     avg_trades_per_year = total_trades / span_years
 
     def _leg_summary(leg: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -5291,7 +5311,7 @@ def _build_combained_portfolio_snapshot(portfolio_doc: dict[str, Any], investmen
         "strategy_id": str(portfolio_doc.get("_id") or ""),
         "strategy_name": str(portfolio_doc.get("strategy_name") or portfolio_doc.get("name") or "Unnamed").strip() or "Unnamed",
         "description": str(portfolio_doc.get("description") or "").strip(),
-        "total_stocks": len(investments),
+        "total_stocks": len([row for row in investments if int(row.get("position_status", 1) or 1) != SKIPPED_STATUS]),
         "holdings": active_holdings,
         "current_investment": round(active_investment, 2),
         "investment_value": round(active_investment, 2),
@@ -5467,6 +5487,10 @@ def _fetch_live_ltp_map(stocks: list[dict[str, Any]]) -> dict[str, float]:
     return ltp_map
 
 
+# a pick that was not bought: kept on the portfolio so the reason is visible, but it is no holding
+SKIPPED_STATUS = 3
+
+
 def save_investment_portfolio(invest_stocks: list[dict[str, Any]], strategy_id: str) -> int:
     strategy_oid = _as_object_id(strategy_id)
     db = MongoData()._db
@@ -5475,8 +5499,35 @@ def save_investment_portfolio(invest_stocks: list[dict[str, Any]], strategy_id: 
     )
     live_ltp_map = _fetch_live_ltp_map(invest_stocks)
     investment_docs = []
+    skipped_docs: list[dict[str, Any]] = []
     for stock in invest_stocks:
         symbol = str(stock.get("symbol") or "").strip()
+        # a holding needs shares: a negative quantity (no cash to buy with) is never saved
+        quantity = int(_safe_float(stock.get("qty"), 0))
+        if quantity < 0:
+            continue
+        if quantity == 0:
+            # a pick whose single share did not fit the budget: kept on record as "skipped" (status 3),
+            # not as a holding, so the portfolio shows why it is missing
+            if stock.get("skip_reason") and symbol:
+                skipped_docs.append({
+                    "symbol": symbol,
+                    "entry_price": _safe_float(stock.get("last_price")),
+                    "entry_date": datetime.utcnow(),
+                    "strategy_id": strategy_oid,
+                    "position_status": SKIPPED_STATUS,
+                    "position_qty": 0,
+                    "exited_qty": 0,
+                    "symbol_type": "equity",
+                    "rank": int(_safe_float(stock.get("rank"), 0)),
+                    "universe": stock.get("universe"),
+                    "sector": stock.get("sector"),
+                    "score": _safe_float(stock.get("score")),
+                    "investment_amount": 0.0,
+                    "budget": _safe_float(stock.get("Investment")),
+                    "skip_reason": str(stock.get("skip_reason")),
+                })
+            continue
         stock_meta = stock_meta_map.get(symbol, {})
         entry_price = live_ltp_map.get(symbol.upper()) or _safe_float(stock.get("last_price"))
         resolved_token = (
@@ -5536,6 +5587,8 @@ def save_investment_portfolio(invest_stocks: list[dict[str, Any]], strategy_id: 
         investment_docs.append(investment_doc)
     if not investment_docs:
         return 0
+    if skipped_docs:
+        db[INVESTMENT_COLLECTION].insert_many(skipped_docs)
     insert_result = db[INVESTMENT_COLLECTION].insert_many(investment_docs)
     inserted_ids = list(insert_result.inserted_ids or [])
     post_insert_updates: list[UpdateOne] = []
@@ -5577,11 +5630,12 @@ def save_portfolio_settings(portfolio_data: dict[str, Any]) -> str:
 
 
 
-def get_scanner_portfolio_options() -> list[dict[str, str]]:
+def get_scanner_portfolio_options(owner_id: str | None = None) -> list[dict[str, str]]:
+    """Every portfolio with its parent ("" = top level), so the UI can draw the tree."""
     db = MongoData()._db
     items = list(
         db[PORTFOLIO_MASTER_COLLECTION]
-        .find({}, {"_id": 1, "name": 1, "created_at": 1})
+        .find({"owner_id": owner_id} if owner_id is not None else {}, {"_id": 1, "name": 1, "parent_id": 1, "created_at": 1})
         .sort("created_at", -1)
     )
     options: list[dict[str, str]] = []
@@ -5589,17 +5643,35 @@ def get_scanner_portfolio_options() -> list[dict[str, str]]:
         value = str(item.get("_id") or "").strip()
         name = str(item.get("name") or "").strip()
         if value and name:
-            options.append({"_id": value, "name": name})
+            options.append({"_id": value, "name": name, "parent_id": str(item.get("parent_id") or "").strip()})
     return options
 
 
-def _resolve_scanner_portfolio_master(portfolio_settings: dict[str, Any]) -> tuple[str, str]:
+def _scanner_portfolio_tree_ids(portfolio_master_id: str) -> list[str]:
+    """The portfolio itself plus all its sub portfolios, at any depth."""
     db = MongoData()._db
+    children: dict[str, list[str]] = {}
+    for doc in db[PORTFOLIO_MASTER_COLLECTION].find({}, {"_id": 1, "parent_id": 1}):
+        parent_id = str(doc.get("parent_id") or "").strip()
+        if parent_id:
+            children.setdefault(parent_id, []).append(str(doc.get("_id")))
+    ids = [portfolio_master_id]
+    for current in ids:  # grows while walking down the tree
+        ids.extend(child for child in children.get(current, []) if child not in ids)
+    return ids
+
+
+def _resolve_scanner_portfolio_master(portfolio_settings: dict[str, Any], owner_id: str = "", is_admin: bool = False) -> tuple[str, str]:
+    db = MongoData()._db
+    # a user only ever sees / reuses portfolios they added (an admin also sees older, owner-less ones)
+    owned: dict[str, Any] = {"$or": [{"owner_id": owner_id}, {"owner_id": {"$exists": False}}]} if is_admin else {"owner_id": owner_id}
     provided_portfolio_id = str(portfolio_settings.get("portfolio_id") or "").strip()
     provided_name = str(portfolio_settings.get("portfolio_name") or portfolio_settings.get("name") or "").strip()
 
     if provided_portfolio_id:
-        portfolio_doc = db[PORTFOLIO_MASTER_COLLECTION].find_one({"_id": _as_object_id(provided_portfolio_id)}, {"_id": 1, "name": 1})
+        portfolio_doc = db[PORTFOLIO_MASTER_COLLECTION].find_one(
+            {"_id": _as_object_id(provided_portfolio_id), **({} if is_admin else owned)}, {"_id": 1, "name": 1}
+        )
         if not portfolio_doc:
             raise ValueError("Portfolio not found.")
         portfolio_name = str(portfolio_doc.get("name") or "").strip()
@@ -5610,28 +5682,42 @@ def _resolve_scanner_portfolio_master(portfolio_settings: dict[str, Any]) -> tup
     if not provided_name:
         raise ValueError("portfolio_name is required.")
 
+    parent_id = str(portfolio_settings.get("parent_portfolio_id") or "").strip()
+    if parent_id and not db[PORTFOLIO_MASTER_COLLECTION].find_one({"_id": _as_object_id(parent_id), **({} if is_admin else owned)}, {"_id": 1}):
+        raise ValueError("Parent portfolio not found.")
+
+    # names only have to be unique among portfolios under the same parent
     existing_doc = db[PORTFOLIO_MASTER_COLLECTION].find_one(
-        {"name": {"$regex": f"^{re.escape(provided_name)}$", "$options": "i"}},
+        {
+            "name": {"$regex": f"^{re.escape(provided_name)}$", "$options": "i"},
+            "parent_id": parent_id if parent_id else {"$in": [None, ""]},
+            **owned,
+        },
         {"_id": 1, "name": 1},
     )
     if existing_doc:
         portfolio_name = str(existing_doc.get("name") or "").strip() or provided_name
         return str(existing_doc.get("_id")), portfolio_name
 
-    result = db[PORTFOLIO_MASTER_COLLECTION].insert_one({"name": provided_name, "created_at": datetime.utcnow()})
+    result = db[PORTFOLIO_MASTER_COLLECTION].insert_one(
+        {"name": provided_name, "parent_id": parent_id, "created_at": datetime.utcnow(), **({"owner_id": owner_id} if owner_id else {})}
+    )
     return str(result.inserted_id), provided_name
 
-def save_portfolio(portfolio_settings: dict[str, Any], invest_stock_data: list[dict[str, Any]]) -> dict[str, Any]:
+def save_portfolio(portfolio_settings: dict[str, Any], invest_stock_data: list[dict[str, Any]], owner_id: str = "", is_admin: bool = False) -> dict[str, Any]:
     if not portfolio_settings:
         raise ValueError("portfolio_settings is required.")
     if not invest_stock_data:
         raise ValueError("invest_stock_data is required.")
 
-    resolved_portfolio_id, resolved_portfolio_name = _resolve_scanner_portfolio_master(portfolio_settings)
+    resolved_portfolio_id, resolved_portfolio_name = _resolve_scanner_portfolio_master(portfolio_settings, owner_id, is_admin)
     next_portfolio_settings = dict(portfolio_settings)
+    next_portfolio_settings.pop("parent_portfolio_id", None)  # kept on the portfolio, not the strategy
     next_portfolio_settings["portfolio_id"] = resolved_portfolio_id
     next_portfolio_settings["portfolio_name"] = resolved_portfolio_name
     next_portfolio_settings["name"] = resolved_portfolio_name
+    if owner_id:
+        next_portfolio_settings["owner_id"] = owner_id  # counted against the user's portfolio limit
 
     portfolio_strategy_id = save_portfolio_settings(next_portfolio_settings)
     inserted_count = save_investment_portfolio(invest_stock_data, portfolio_strategy_id)
@@ -5677,6 +5763,8 @@ def update_portfolio_investments(
         raise ValueError("invest_stock_data or score_data is required.")
 
     inserted_count = save_investment_portfolio(payload_rows, portfolio_strategy_id)
+    if inserted_count == 0:
+        raise ValueError("Nothing was invested: there is no cash to buy these stocks with.")
     _clear_portfolio_summary_cache()
     return {
         "status": "success",
@@ -5713,11 +5801,15 @@ def _update_position_as_exited(investment_id: ObjectId, exit_price: float, exit_
 
 
 def rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
+    from scanner.price_filter import price_bounds, rank_with_price_filter
+
     detail = get_portfolio_detail(strategy_id)
+    # the filter saved with the strategy applies to every rebalance's new buys
+    min_price, max_price = price_bounds(detail.get("portfolio") or {}, require_enabled=True)
     score_request = {
         "index_name": detail.get("strategy_index"),
         "sectors": detail.get("sector"),
-        "min_price": None,
+        "min_price": None,  # score everything; the price filter is applied below, to buys only
         "max_price": None,
         "top_n": detail.get("entry_rank"),
         "total_capital": detail.get("starting_capital"),
@@ -5726,8 +5818,13 @@ def rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
     }
     score_result = generate_stock_scores(score_request)
     stocks_scored = score_result.get("stocks_scored", [])
-    score_map = {str(item.get("symbol")): item for item in stocks_scored}
+    if not stocks_scored:
+        # without a ranking every holding would look "below exit rank" and be sold
+        raise ValueError(f"Rebalance not done, nothing was changed: {score_result.get('message') or 'no stocks could be scored.'}")
     active_positions = [row for row in detail.get("investments", []) if int(row.get("position_status", 1) or 1) == 1]
+    held = {str(row.get("symbol") or "").strip() for row in active_positions}
+    stocks_scored = rank_with_price_filter(stocks_scored, min_price, max_price, held)
+    score_map = {str(item.get("symbol")): item for item in stocks_scored}
 
     db = MongoData()._db
     starting_capital = _safe_float(detail.get("starting_capital"))
@@ -5773,17 +5870,33 @@ def rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
 
     cash_balance += exit_stock_investment_amount
     active_symbols = {str(p.get("symbol") or "").strip() for p in active_positions if int(p.get("position_status", 1) or 1) == 1}
-    eligible_new_stocks = [row for row in stocks_scored if int(_safe_float(row.get("rank"), 999999)) <= entry_rank_threshold and str(row.get("symbol") or "").strip() not in active_symbols]
-    target_buy_count = len(exited_stocks)
-    capital_per_stock = (cash_balance / target_buy_count) if target_buy_count else 0.0
+    exited_symbols = {str(item.get("symbol") or "").strip() for item in exited_stocks}
+    # New buys follow the same rule as the EOD Score page and the backtest (scanner/buy_plan.py):
+    # every open slot gets an equal budget; cash left over buys one share of a stock whose budget fell
+    # short; with Stock Rollover on, a stock that still cannot be bought is replaced by the next ranked
+    # one that fits; otherwise it is only skipped.
+    from scanner.buy_plan import plan_buys, skip_reason
+    from scanner.rollover import roll_over
+
+    portfolio_settings = detail.get("portfolio") or {}
+    rollover = portfolio_settings.get("stock_rollover") is True
+    reuse_leftover = portfolio_settings.get("reuse_leftover_cash") is True
+    ranked_rows = sorted(stocks_scored, key=lambda row: _safe_float(row.get("rank"), 999999))
+    row_of = {str(row.get("symbol") or "").strip(): row for row in ranked_rows}
+    price_of = lambda symbol: _safe_float((row_of.get(symbol) or {}).get("last_price"))
+    held_after = len(active_symbols - exited_symbols)
+    open_slots = max(entry_rank_threshold - held_after, 0)  # also fills slots left empty by an earlier skip
+    top_symbols = [str(row.get("symbol") or "").strip() for row in ranked_rows[:entry_rank_threshold]]
+    candidates = [symbol for symbol in top_symbols if symbol not in active_symbols][:open_slots]
+    if rollover and candidates:
+        candidates = roll_over(candidates, [str(row.get("symbol") or "").strip() for row in ranked_rows],
+                               cash_balance, price_of, active_symbols)
+    bought, skipped = plan_buys(candidates, price_of, cash_balance, reuse_leftover=reuse_leftover)
+    budget = cash_balance / len(candidates) if candidates else 0.0
     new_buy_investment_amount = 0.0
-    for stock in eligible_new_stocks:
-        if len(insert_status) >= target_buy_count:
-            break
-        ltp = _safe_float(stock.get("last_price"))
-        qty = int(capital_per_stock // ltp) if ltp > 0 else 0
-        if qty <= 0:
-            continue
+    skipped_status: list[dict[str, Any]] = []
+    for symbol, qty, ltp in bought:
+        stock = row_of[symbol]
         investment_amount = round(qty * ltp, 2)
         db[INVESTMENT_COLLECTION].insert_one(
             {
@@ -5816,6 +5929,31 @@ def rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
         )
         cash_balance -= investment_amount
         new_buy_investment_amount += investment_amount
+    for symbol, ltp in skipped:
+        # kept on record as "skipped" (status 3), with the reason, not as a holding
+        stock = row_of[symbol]
+        reason = skip_reason(ltp, budget, cash_balance, rollover)
+        db[INVESTMENT_COLLECTION].insert_one(
+            {
+                "symbol": stock.get("symbol"),
+                "entry_price": ltp,
+                "entry_date": datetime.utcnow(),
+                "strategy_id": _as_object_id(strategy_id),
+                "position_status": SKIPPED_STATUS,
+                "position_qty": 0,
+                "exited_qty": 0,
+                "symbol_type": "equity",
+                "sector": stock.get("sector"),
+                "universe": stock.get("universe"),
+                "score": stock.get("score"),
+                "rank": stock.get("rank"),
+                "investment_amount": 0.0,
+                "budget": round(budget, 2),
+                "skip_reason": reason,
+            }
+        )
+        skipped_status.append({"symbol": stock.get("symbol"), "rank": stock.get("rank"), "entry_price": round(ltp, 2), "reason": reason})
+    if bought or skipped:
         _clear_portfolio_summary_cache()
 
     return {
@@ -5828,6 +5966,7 @@ def rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
         "exited_stocks": exited_stocks,
         "update_status": update_status,
         "insert_status": insert_status,
+        "skipped_stocks": skipped_status,
     }
 
 
@@ -5844,7 +5983,9 @@ def invest_goldbees_strategy(strategy_id: str) -> dict[str, Any]:
 
     total_investment_amount = sum(_safe_float(stock.get("entry_price")) * int(_safe_float(stock.get("position_qty"), 0)) for stock in active_positions)
     current_investment_amount = sum(_safe_float(stock.get("ltp")) * int(_safe_float(stock.get("position_qty"), 0)) for stock in active_positions)
-    current_remaining_amount = _safe_float(detail.get("starting_capital")) - total_investment_amount
+    # cash the portfolio really has: starting capital less what the open holdings cost, plus what
+    # every earlier exit made or lost (leaving that out bought gold with money that was not there)
+    current_remaining_amount = _compute_idle_cash(_safe_float(detail.get("starting_capital")), detail.get("investments", []))
     remaining_payment = current_remaining_amount + current_investment_amount
 
     for stock in active_positions:
@@ -5965,9 +6106,6 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         get_universe_stocks,
     )
 
-    INDICATOR_SETTINGS: dict[str, dict[str, Any]] = {
-        "supertrend_1_2_5": {"name": "supertrend", "params": (1, 2.7)},
-    }
     DEFAULT_FORMULA = "((70% * 6 Month Volatility) + (20% * 3 Month Performance) + (10% * 1 Year Performance)) / 3 Month Volatility"
     DEFAULT_FILTER_ACTION = "go_cash"
     DEFAULT_UNIVERSES = ["nifty_50", "nifty_500"]
@@ -5980,8 +6118,8 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     exit_rank = int(payload.get("exit_rank", 40))
     rebalance_frequency = str(payload.get("rebalance_frequency", "Monthly"))
     rebalance_day = int(payload.get("rebalance_date", 10))
-    min_price = payload.get("min_price")
-    max_price = payload.get("max_price")
+    from scanner.price_filter import price_bounds
+    min_price, max_price = price_bounds(payload)
     formula = str(payload.get("formula", DEFAULT_FORMULA)).strip() or DEFAULT_FORMULA
     strategy_name = str(payload.get("strategy_name", "My Strategy")).strip() or "My Strategy"
 
@@ -5992,9 +6130,12 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
 
     # Regime filter
     exit_regime_filter_status = bool(payload.get("regime_filter_status", True))
-    regime_filter = str(payload.get("regime_filter", "supertrend_1_2_5"))
-    indicator_cfg = INDICATOR_SETTINGS.get(regime_filter, INDICATOR_SETTINGS["supertrend_1_2_5"])
-    indicator_name = indicator_cfg["name"]
+    from scanner.market_filter import clean_params
+    from scanner.charges import charge_settings
+    charges = charge_settings(payload)
+    indicator_name = str(payload.get("regime_indicator") or "supertrend").lower()
+    regime_timeframe = str(payload.get("regime_timeframe") or "weekly").lower()
+    indicator_params = clean_params(indicator_name, payload.get("regime_params"))
     regime_filter_indexes = str(payload.get("regime_filter_indexes", "nifty_500")).strip()
     regime_filter_action = str(payload.get("regime_filter_action", DEFAULT_FILTER_ACTION))
 
@@ -6019,17 +6160,20 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     print(f"\n=== Scanner Backtest Configuration ===")
     print(f"Strategy: {strategy_name} | Indexes: {indexes} | Capital: {capital:,.0f}")
     print(f"Entry: {entry_rank} | Exit: {exit_rank} | {rebalance_frequency} day={rebalance_day}")
-    print(f"Regime: {indicator_name} ({regime_filter_indexes}) → {regime_filter_action}")
+    print(f"Regime: {regime_timeframe} {indicator_name} {indicator_params} ({regime_filter_indexes}) → {regime_filter_action}")
     print(f"Gold: {uncorrelated_asset_type} alloc={gold_alloc:.0%} | Start: {start_dt.date()} | End: {end_dt.date()}")
 
     # Load data
-    stock_symbols = get_universe_stocks(indexes)
+    from scanner.sector_filter import symbols_in_sectors
+    stock_symbols = symbols_in_sectors(get_universe_stocks(indexes), payload.get("sectors"))
     print(f"Loaded {len(stock_symbols)} symbols.")
 
     df_index = load_index_daily(regime_filter_indexes, start_dt, end_dt)
+    regime_history = load_index_daily(regime_filter_indexes, pd.Timestamp(start_dt) - pd.DateOffset(years=10), end_dt)
     df_gold = load_index_daily(uncorrelated_asset_type, start_dt, end_dt)
     extended_start = pd.Timestamp(start_dt) - pd.Timedelta(days=500)
-    df_stocks = load_stocks_bulk(stock_symbols, extended_start, end_dt, min_price, max_price)
+    # full price history: the price filter is applied per scoring date inside the engine
+    df_stocks = load_stocks_bulk(stock_symbols, extended_start, end_dt)
 
     print("Running backtest...")
     (
@@ -6065,11 +6209,19 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         EXIT_REGIME_FILTER_STATUS=exit_regime_filter_status,
         UNCORRELATED_ASSET_STATUS=uncorrelated_asset_status,
         INDICATOR_NAME=indicator_name,
-        INDICATOR_PARAMS={"atr_period": 1, "multiplier": 2.7},
+        INDICATOR_PARAMS=indicator_params,
+        REGIME_TIMEFRAME=regime_timeframe,
+        REGIME_HISTORY=regime_history,
+        ALTERNATIVE_REBALANCE_DAY=str(payload.get("alternative_rebalance_day") or "next_day"),
+        CHARGES=charges,
+        GOLD_AT_START=bool(payload.get("gold_at_start", False)),
         FILTER_ACTION=regime_filter_action,
         REBALANCE_FREQUENCY=rebalance_frequency,
         REBALANCE_DAY_OR_WEEK=rebalance_day,
         UNIVERSE_INDEXES=indexes,
+        MIN_PRICE=min_price,
+        MAX_PRICE=max_price,
+        STOCK_ROLLOVER=bool(payload.get("stock_rollover", False)),
         STOPLOSS_STATUS=stoploss_status,
         STOPLOSS_PERCENT=stoploss_percent,
         STOPLOSS_BUY_TIMING=stoploss_rebalance_timing,
@@ -6478,13 +6630,8 @@ def run_bees_ratio_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     avg_loss = (sum(t["roi"] for t in losses) / len(losses)) if losses else 0.0
     biggest_winner = max(wins, key=lambda t: t["roi"]) if wins else None
     biggest_loser = min(losses, key=lambda t: t["roi"]) if losses else None
-    # Same expectancy-style formula run_scanner_backtest's engine uses
-    # (backtest_engine.py:1419-1424) — not a plain avg_win/avg_loss ratio.
-    risk_reward = (
-        (avg_win * (win_rate / 100.0)) / (abs(avg_loss) * (1 - win_rate / 100.0))
-        if losses and 0 < win_rate < 100
-        else None
-    )
+    # how much a winning trade makes on average for every 1 a losing trade loses
+    risk_reward = (avg_win / abs(avg_loss)) if wins and losses and avg_loss else None
     years_bt = max((end_dt - start_dt).days / 365.0, 1e-9)
     avg_trades_per_year = total_trades / years_bt
 
@@ -7314,6 +7461,13 @@ def _backtest_result_to_report(
         "start_date": str(payload.get("start_date", "")),
         "end_date": str(payload.get("end_date", "")),
         "regime_filter": str(payload.get("regime_filter", "")),
+        "regime_indicator": str(payload.get("regime_indicator") or "supertrend"),
+        "regime_timeframe": str(payload.get("regime_timeframe") or "weekly"),
+        "regime_params": payload.get("regime_params") or {},
+        "charges_status": bool(payload.get("charges_status")),
+        "gold_at_start": bool(payload.get("gold_at_start", False)),
+        "brokerage_per_order": str(payload.get("brokerage_per_order", 0)),
+        "slippage_percent": str(payload.get("slippage_percent", 0)),
         "regime_filter_action": str(payload.get("regime_filter_action", "")),
         "regime_filter_indexes": str(payload.get("regime_filter_indexes", "")),
         "uncorrelated_asset_type": str(payload.get("uncorrelated_asset_type", "")),

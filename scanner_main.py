@@ -81,3 +81,34 @@ async def _auto_prewarm_fno_stocks() -> None:
         except Exception:
             log.exception("[STARTUP] FNO stocks prewarm failed.")
     asyncio.create_task(_bg())
+
+
+# ── Live prices: keep every actively held stock subscribed on Angel One's websocket ──
+def _watch_active_holdings() -> int:
+    from features.mongo_data import MongoData
+    from scanner.angelone import watch_symbols
+    from scanner.service import INVESTMENT_COLLECTION
+
+    db = MongoData()._db
+    if not db["kite_market_config"].find_one({"broker": "angelone", "api_key": {"$nin": [None, ""]}}, {"_id": 1}):
+        return 0
+    # unique symbols across all portfolios; position_status 1 (or unset) = still held
+    symbols = db[INVESTMENT_COLLECTION].distinct("symbol", {"position_status": {"$in": [1, None]}})
+    return watch_symbols(db, symbols)
+
+
+@app.on_event("startup")
+async def _auto_watch_active_holdings() -> None:
+    """Subscribes all held stocks at boot, then every minute picks up newly bought ones."""
+    async def _loop():
+        last_count = -1
+        while True:
+            try:
+                count = await asyncio.to_thread(_watch_active_holdings)
+                if count != last_count:
+                    log.warning("[LIVE PRICES] watching %d actively held stocks.", count)
+                    last_count = count
+            except Exception:
+                log.exception("[LIVE PRICES] could not subscribe active holdings.")
+            await asyncio.sleep(60)
+    asyncio.create_task(_loop())

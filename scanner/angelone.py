@@ -245,16 +245,8 @@ def fetch_angelone_quotes(db, exchange_tokens: dict[str, list[str]], mode: str =
     return out
 
 
-def fetch_angelone_ltp_map(db, symbols: list[str], stocks_collection: str = "scanner_stocks_list") -> dict[str, float]:
-    """Current LTP for NSE stocks from Angel One: {"RELIANCE": 1234.5, ...}.
-
-    Tokens come from scanner_stocks_list.angelone_symbol_id, else Angel's scrip master.
-    Raises ValueError when Angel One cannot be logged in to (credentials / TOTP / server).
-    Symbols Angel does not return are simply missing from the result.
-    """
-    wanted = sorted({str(s or "").strip().upper() for s in symbols if str(s or "").strip()})
-    if not wanted:
-        return {}
+def _nse_tokens_for(db, wanted: list[str], stocks_collection: str) -> dict[str, str]:
+    """{symbol: NSE token} from scanner_stocks_list.angelone_symbol_id, else Angel's scrip master."""
     token_by_symbol: dict[str, str] = {}
     for row in db[stocks_collection].find({"symbol": {"$in": wanted}}, {"_id": 0, "symbol": 1, "angelone_symbol_id": 1}):
         sym = str(row.get("symbol") or "").strip().upper()
@@ -266,9 +258,43 @@ def fetch_angelone_ltp_map(db, symbols: list[str], stocks_collection: str = "sca
             tok = resolve_equity_token(sym)
             if tok:
                 token_by_symbol[sym] = tok
+    return token_by_symbol
+
+
+def watch_symbols(db, symbols: list[str], stocks_collection: str = "scanner_stocks_list") -> int:
+    """Subscribe these stocks on the live websocket (without waiting for prices); returns how many."""
+    from scanner.angelone_ws import get_live_ltps
+
+    wanted = sorted({str(s or "").strip().upper() for s in symbols if str(s or "").strip()})
+    tokens = list(dict.fromkeys(_nse_tokens_for(db, wanted, stocks_collection).values()))
+    if tokens:
+        get_live_ltps(db, tokens, wait=0)
+    return len(tokens)
+
+
+def fetch_angelone_ltp_map(db, symbols: list[str], stocks_collection: str = "scanner_stocks_list") -> dict[str, float]:
+    """Current LTP for NSE stocks from Angel One: {"RELIANCE": 1234.5, ...}, from the live
+    websocket (angelone_ws.py) with REST quotes as the fallback.
+
+    Tokens come from scanner_stocks_list.angelone_symbol_id, else Angel's scrip master.
+    Raises ValueError when Angel One cannot be logged in to (credentials / TOTP / server).
+    Symbols Angel does not return are simply missing from the result.
+    """
+    wanted = sorted({str(s or "").strip().upper() for s in symbols if str(s or "").strip()})
+    if not wanted:
+        return {}
+    token_by_symbol = _nse_tokens_for(db, wanted, stocks_collection)
     symbol_by_token = {tok: sym for sym, tok in token_by_symbol.items()}
-    quotes = fetch_angelone_quotes(db, {"NSE": list(symbol_by_token)}, mode="LTP")
-    ltp_map: dict[str, float] = {}
+    # websocket first (up to 1000 stocks, no per-call limit); REST only for what it lacks
+    try:
+        from scanner.angelone_ws import get_live_ltps
+        live = get_live_ltps(db, list(symbol_by_token))
+    except Exception as exc:
+        print(f"[angelone-ws] unavailable, using REST quotes: {exc}", flush=True)
+        live = {}
+    ltp_map: dict[str, float] = {symbol_by_token[tok]: ltp for tok, ltp in live.items() if tok in symbol_by_token}
+    missing = [tok for tok in symbol_by_token if tok not in live]
+    quotes = fetch_angelone_quotes(db, {"NSE": missing}, mode="LTP")
     for (_ex, tok), item in quotes.items():
         sym = symbol_by_token.get(tok)
         try:

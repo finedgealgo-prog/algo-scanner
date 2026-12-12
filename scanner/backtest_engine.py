@@ -63,6 +63,20 @@ def ensure_datetime_index(values):
     return dt_index[dt_index.notna()].sort_values().unique()
 
 
+def drop_bad_ticks(df: pd.DataFrame, col: str = "i_close_price", limit: float = 0.5) -> pd.DataFrame:
+    """Removes a row whose price is more than `limit` away from BOTH neighbours in the same direction:
+    one wrong tick (for example GoldBees showing 3413 on 27-Oct-2019, a Muhurat session, when it
+    traded near 34). A real crash or jump stays, because the next day does not move straight back."""
+    if df is None or len(df) < 3 or col not in df:
+        return df
+    price = pd.to_numeric(df[col], errors="coerce")
+    before, after = price.pct_change(), price.pct_change(-1)
+    bad = (before.abs() > limit) & (after.abs() > limit) & (np.sign(before) == np.sign(after))
+    if bad.any():
+        print(f"⚠️ dropped {int(bad.sum())} bad price row(s): {[str(d.date()) for d in df.index[bad.to_numpy()]]}")
+    return df[~bad.to_numpy()]
+
+
 def get_latest_index_price(df_index, date, price_col="i_close_price"):
     sub = df_index[df_index.index <= date]
     if sub.empty:
@@ -92,7 +106,8 @@ def _parse_universe_date(date_str: str):
 
 
 def get_universe_stocks(universes=None):
-    """Load all stocks from active scanner_universe_stock_list records."""
+    """Every stock that was ever in these indices - the price data a backtest has to load.
+    Which of them can be traded on a given date comes from get_universe_stocks_at_date."""
     if universes is None:
         universes = ["nifty_50"]
     col = _mongo_col("scanner_universe_stock_list")
@@ -355,8 +370,8 @@ def compute_sigma_scores_core(df_stocks, ev_date, expr, df_meta=None, mode="back
 # ===============================
 # Regime Indicators
 # ===============================
-def compute_weekly_supertrend_fast(df_index_daily, atr_period=1, multiplier=2.5):
-    wk = df_index_daily.resample("W-MON", label="left", closed="left").agg(
+def compute_weekly_supertrend_fast(df_index_daily, atr_period=1, multiplier=2.5, rule="W-MON"):
+    wk = df_index_daily.resample(rule, label="left", closed="left").agg(
         {"i_open_price": "first", "i_high_price": "max", "i_low_price": "min", "i_close_price": "last"}
     ).dropna()
     hi, lo, cl = wk["i_high_price"].values, wk["i_low_price"].values, wk["i_close_price"].values
@@ -450,45 +465,56 @@ def compute_weekly_parabolic_sar_fast(df_index_daily, step=0.02, max_step=0.2):
 # ===============================
 # Rebalance Date Generator
 # ===============================
-def generate_rebalance_dates(df_index, start_date, end_date, rebalance_frequency, rebalance_day_or_week):
+def generate_rebalance_dates(df_index, start_date, end_date, rebalance_frequency, rebalance_day_or_week,
+                             holiday="next_day"):
     start_date = pd.Timestamp(start_date)
     end_date = pd.Timestamp(end_date)
     freq = rebalance_frequency.strip().lower()
     dates = []
+
+    def trading_day(target):
+        """The target date, or if the market is shut that day, the one chosen by `holiday`."""
+        if target > end_date:
+            return pd.NaT
+        if str(holiday).lower() == "previous_day":
+            day = df_index[df_index.index <= target].index.max()
+            return day if pd.notna(day) and day >= start_date else pd.NaT
+        return df_index[df_index.index >= target].index.min()
+
     weekday_map = {1: "MON", 2: "TUE", 3: "WED", 4: "THU", 5: "FRI"}
     weekday_code = weekday_map.get(int(rebalance_day_or_week), "MON")
 
     if freq == "monthly":
         for m in pd.date_range(start_date, end_date, freq="MS"):
             target = m + pd.DateOffset(days=int(rebalance_day_or_week) - 1)
-            cand = df_index[df_index.index >= target].index.min()
+            cand = trading_day(target)
             if pd.notna(cand) and cand <= end_date:
                 dates.append(cand)
     elif freq == "weekly":
         for d in pd.date_range(start_date, end_date, freq=f"W-{weekday_code}"):
-            cand = df_index[df_index.index >= d].index.min()
+            cand = trading_day(d)
             if pd.notna(cand) and cand <= end_date:
                 dates.append(cand)
     elif freq == "bi-weekly":
         all_days = pd.date_range(start_date, end_date, freq=f"W-{weekday_code}")[::2]
         for d in all_days:
-            cand = df_index[df_index.index >= d].index.min()
+            cand = trading_day(d)
             if pd.notna(cand) and cand <= end_date:
                 dates.append(cand)
     elif freq == "bi-monthly":
         for m in pd.date_range(start_date, end_date, freq="MS"):
             target = m + pd.Timedelta(days=7) + pd.DateOffset(days=(rebalance_day_or_week - 1))
-            cand = df_index[df_index.index >= target].index.min()
+            cand = trading_day(target)
             if pd.notna(cand) and cand <= end_date:
                 dates.append(cand)
     elif freq == "quarterly":
         for q in pd.date_range(start_date, end_date, freq="QS"):
             target = q + pd.DateOffset(days=int(rebalance_day_or_week) - 1)
-            cand = df_index[df_index.index >= target].index.min()
+            cand = trading_day(target)
             if pd.notna(cand) and cand <= end_date:
                 dates.append(cand)
     else:
-        return generate_rebalance_dates(df_index, start_date, end_date, "Monthly", rebalance_day_or_week)
+        return generate_rebalance_dates(df_index, start_date, end_date, "Monthly", rebalance_day_or_week, holiday)
 
     return sorted(set(dates))
 
@@ -510,7 +536,14 @@ def ultra_backtest_v2_fastest_fixed_v3(
     EXIT_REGIME_FILTER_STATUS=True,
     UNCORRELATED_ASSET_STATUS=True,
     INDICATOR_NAME="supertrend",
-    INDICATOR_PARAMS=(1, 2.5),
+    INDICATOR_PARAMS=None,
+    REGIME_TIMEFRAME="weekly",      # "weekly" or "monthly" candles
+    REGIME_HISTORY=None,            # index candles from before start_date, so the indicator is warmed up
+    ALTERNATIVE_REBALANCE_DAY="next_day",  # rebalance day is a holiday: "next_day" or "previous_day"
+    GOLD_AT_START=False,  # the market is weak when the backtest starts: True = buy the hedge asset (gold) on the
+    # very first day, False = wait for the first rebalance date and buy it then, if the market is still weak
+    CHARGES=None,  # None = no costs; {"brokerage_per_order": 0, "slippage_percent": 0} adds them
+    # together with taxes and fees on every trade (see scanner/charges.py)
     FILTER_ACTION="go_cash",
     REBALANCE_FREQUENCY="Monthly",
     REBALANCE_DAY_OR_WEEK=15,
@@ -526,6 +559,9 @@ def ultra_backtest_v2_fastest_fixed_v3(
     # fixed slot (qty=0) rolls that slot's cash into the remaining candidates'
     # slots instead of leaving it idle. Off by default — existing strategies
     # keep their original fixed cash/len(candidates) sizing unless opted in.
+    MIN_PRICE=None,  # price filter on buying: new buys (rebalance / re-entry / stop-loss refill)
+    MAX_PRICE=None,  # must be priced in this range; held stocks are not sold for leaving it
+    STOCK_ROLLOVER=False,  # a stock too expensive for its slot gives it to the next ranked one (see rollover.py)
 ):
     print("REBALANCE_FREQUENCY",REBALANCE_FREQUENCY,"INDICATOR_NAME",INDICATOR_NAME,"INDICATOR_PARAMS",INDICATOR_PARAMS)
     """
@@ -539,14 +575,19 @@ def ultra_backtest_v2_fastest_fixed_v3(
     """
 
     import numpy as np, pandas as pd, re, time, os
+    from scanner.rollover import roll_over
     from openpyxl import Workbook
     t0 = time.time()
+    _universe_docs_cache.clear()  # pick up a rebalance synced since the last run
     
     # ------------------------------------------------------
     # Expand stock history window by 500 days for score lookbacks
     # ------------------------------------------------------
     buffer_days = 500
     extended_start_date = pd.to_datetime(start_date) - pd.Timedelta(days=buffer_days)
+
+    df_index = drop_bad_ticks(df_index)
+    df_gold = drop_bad_ticks(df_gold)
 
     # Keep the stock data only from (extended_start_date → end_date)
     df_stocks = df_stocks.loc[(df_stocks.index >= extended_start_date) & (df_stocks.index <= end_date)].copy()
@@ -573,8 +614,24 @@ def ultra_backtest_v2_fastest_fixed_v3(
             total += (px or 0.0) * q
         return total
 
+    from scanner.charges import PARTS, trade_charges, buy_cost_factor, buy_flat_cost
+    # share quantities are worked out with these, so a buy and its charges fit in the cash
+    BUY_COST = buy_cost_factor(CHARGES)
+    GOLD_COST = buy_cost_factor(CHARGES, is_etf=True)
+    BUY_FLAT = buy_flat_cost(CHARGES)
+    charges_paid = dict.fromkeys(PARTS, 0.0)
+
     def add_trade_row(d, symbol, action, qty, px,  rank=None):
         nonlocal cash
+        charge = 0.0
+        if qty and action.startswith(("BUY", "SELL")):
+            buying = action.startswith("BUY")
+            parts = trade_charges(CHARGES, qty * px, buying, is_etf=symbol == "gold_bees")
+            for part, amount in parts.items():
+                charges_paid[part] += amount
+            charge = sum(parts.values())
+            # the recorded price includes the charges, so every profit figure built from trades is net
+            px = px + charge / qty if buying else px - charge / qty
         if action.startswith("BUY"):
             cash -= qty * px
         elif action.startswith("SELL"):
@@ -587,6 +644,7 @@ def ultra_backtest_v2_fastest_fixed_v3(
             "cash_after": float(round(cash, 2)),
             "cumulative_value": float(round(cum, 2)),
             "remining_capital": float(round(cash, 2)),
+            "charges": float(round(charge, 2)),
             # "rank": int(rank) if rank is not None else None
         })
     
@@ -643,57 +701,14 @@ def ultra_backtest_v2_fastest_fixed_v3(
     # Compute regime signals (Supertrend or Parabolic SAR)
     # ------------------------------------------------------
     if EXIT_REGIME_FILTER_STATUS:
-        name = INDICATOR_NAME.lower()
-        if name == "supertrend":
-            atr = INDICATOR_PARAMS[0] if not isinstance(INDICATOR_PARAMS, dict) else INDICATOR_PARAMS.get("atr_period", 1)
-            mult = INDICATOR_PARAMS[1] if not isinstance(INDICATOR_PARAMS, dict) else INDICATOR_PARAMS.get("multiplier", 2.5)
-            df_week = compute_weekly_supertrend_fast(df_index, atr, mult)
-            sig_map = dict(zip(df_week.index, df_week["signal"]))
-        elif name in ("parabolic_sar", "psar"):
-            # INDICATOR_PARAMS can be tuple/list (step, max_step) or dict {"step":..., "max_step":...}
-            if isinstance(INDICATOR_PARAMS, dict):
-                step = INDICATOR_PARAMS.get("step", 0.02)
-                max_step = INDICATOR_PARAMS.get("max_step", 0.2)
-            else:
-                try:
-                    step, max_step = float(INDICATOR_PARAMS[0]), float(INDICATOR_PARAMS[1])
-                except Exception:
-                    step, max_step = 0.02, 0.2
-            df_week = compute_weekly_parabolic_sar_fast(df_index, step=step, max_step=max_step)
-            sig_map = dict(zip(df_week.index, df_week["signal"]))
-        elif name == "macd":
-
-            if isinstance(INDICATOR_PARAMS, dict):
-                fast = INDICATOR_PARAMS.get("fast", 50)
-                slow = INDICATOR_PARAMS.get("slow", 100)
-                signal = INDICATOR_PARAMS.get("signal", 15)
-            else:
-                try:
-                    fast, slow, signal = INDICATOR_PARAMS
-                except:
-                    fast, slow, signal = 50, 100, 15
-
-            df_week = compute_weekly_macd_fast(df_index, fast, slow, signal)
-            sig_map = dict(zip(df_week.index, df_week["signal"]))
-
-        else:
-            raise ValueError(f"Unsupported indicator: {INDICATOR_NAME}")
-
-        # If REGIME_MONDAY_ONLY=False, remap any Monday holiday to next trading day in same week
-        if not REGIME_MONDAY_ONLY and sig_map:
-            trading_days = set(df_index.index)
-            remapped: dict = {}
-            for d, signal in sig_map.items():
-                if d in trading_days:
-                    remapped[d] = signal
-                else:
-                    # Find next trading day within same week (up to 6 days ahead)
-                    shifted = df_index.index[df_index.index > d]
-                    shifted = shifted[shifted <= d + pd.Timedelta(days=6)]
-                    if len(shifted) > 0:
-                        remapped[shifted[0]] = signal
-                    # if no trading day found in that week, skip this week entirely
-            sig_map = remapped
+        from scanner.market_filter import regime_signals
+        history = df_index if REGIME_HISTORY is None else REGIME_HISTORY
+        # each signal is dated the first trading day after its candle closed
+        sig_map = regime_signals(history, INDICATOR_NAME, REGIME_TIMEFRAME, INDICATOR_PARAMS)
+        if not sig_map or min(sig_map) > pd.Timestamp(start_date) + pd.Timedelta(days=45):
+            ready = f"{min(sig_map):%d-%b-%Y}" if sig_map else "never"
+            raise ValueError(f"Not enough index history for this market filter: its first signal is {ready}. "
+                             "Use a smaller period, weekly candles, or a later start date.")
     else:
         sig_map = {}
 
@@ -702,7 +717,7 @@ def ultra_backtest_v2_fastest_fixed_v3(
     # Generate rebalance dates
     # ------------------------------------------------------
     rebalance_dates_raw = generate_rebalance_dates(
-        df_index, start_date, end_date, REBALANCE_FREQUENCY, REBALANCE_DAY_OR_WEEK
+        df_index, start_date, end_date, REBALANCE_FREQUENCY, REBALANCE_DAY_OR_WEEK, holiday=ALTERNATIVE_REBALANCE_DAY
     )
     rebalance_dates_raw = sorted(set(rebalance_dates_raw))
 
@@ -811,7 +826,7 @@ def ultra_backtest_v2_fastest_fixed_v3(
     # ------------------------------------------------------
     _snap_cache: dict = {}
 
-    def sigma_score_snapshot(ev_date: pd.Timestamp):
+    def _full_score_snapshot(ev_date: pd.Timestamp):
         if ev_date in _snap_cache:
             return _snap_cache[ev_date]
 
@@ -824,8 +839,14 @@ def ultra_backtest_v2_fastest_fixed_v3(
         hs_np = np.datetime64(hist_start)
         he_np = np.datetime64(hist_end)
 
+        # only the index's members on this date can be ranked; a holding that has left the
+        # index is missing from the ranking, so the rebalance sells it
+        members = set(get_universe_stocks_at_date(UNIVERSE_INDEXES, ev_date)) if UNIVERSE_INDEXES else None
+
         rows = []
         for sym, (idx, prices, opens, highs, lows) in _price_cache.items():
+            if members is not None and sym not in members:
+                continue
             sl = np.searchsorted(idx, hs_np, side="left")
             sr = np.searchsorted(idx, he_np, side="right")
             if sr - sl < 5:
@@ -882,6 +903,84 @@ def ultra_backtest_v2_fastest_fixed_v3(
         result = snap[cols]
         _snap_cache[ev_date] = result
         return result
+
+    def sigma_score_snapshot(ev_date: pd.Timestamp):
+        """Ranking used for trading. With a price filter, a stock can only be bought while it is
+        priced in range; a stock already held stays in the ranking whatever its price, so it is
+        sold only when its rank falls past EXIT_RANK."""
+        full = _full_score_snapshot(ev_date)
+        if full.empty or not (MIN_PRICE or MAX_PRICE):
+            return full
+        # both the close the stock was scored on and the price it would be bought at today
+        # must be in range, so no buy is ever recorded outside it
+        scored_at = full["ch_closing_price"].to_numpy(dtype=float)
+        bought_at = np.array([fast_price(sym, ev_date) or 0.0 for sym in full.index], dtype=float)
+        in_range = np.ones(len(full), dtype=bool)
+        for price in (scored_at, bought_at):
+            in_range &= price >= (MIN_PRICE or 0)
+            if MAX_PRICE:
+                in_range &= price <= MAX_PRICE
+        pool = full[in_range | full.index.isin(list(holdings))].copy()
+        if pool.empty:
+            return pd.DataFrame()
+        pool["rank"] = range(1, len(pool) + 1)  # `full` is already in rank order
+        return pool
+
+    def plan_buys(candidates, d):
+        """Share quantities for a set of new buys, by the one rule the EOD Score page and the live
+        Rebalance also use (scanner/buy_plan.py). Returns [(symbol, qty, price)]."""
+        from scanner.buy_plan import plan_buys as _plan
+        bought, _skipped = _plan(candidates, lambda sym: fast_price(sym, d), cash,
+                                 reuse_leftover=REUSE_LEFTOVER_CASH_STATUS, cost=BUY_COST, flat=BUY_FLAT)
+        return bought
+
+    def restore_full_portfolio(snap, buy_d):
+        """Half Portfolio, market strong again. The halves still held are topped back up to a
+        full slot; ones now ranked past EXIT_RANK are sold; only empty slots get new stocks,
+        so the portfolio never holds more than top_n. Returns (bought, sold) for the event log."""
+        bought, sold = [], []
+
+        def rank_of(sym):
+            return int(snap.loc[sym, "rank"]) if sym in snap.index else None
+
+        for sym, qty in list(holdings.items()):
+            if sym == "gold_bees" or (sym in snap.index and snap.loc[sym, "rank"] <= EXIT_RANK):
+                continue
+            px = fast_price(sym, buy_d)
+            if px:
+                add_trade_row(buy_d, sym, "SELL_REBALANCE", qty, px, rank_of(sym))
+                holdings.pop(sym)
+                holdings_buy_price.pop(sym, None)
+                sold.append({"symbol": sym, "qty": qty, "price": float(px), "rank": rank_of(sym), "action": "SELL_REBALANCE"})
+
+        kept = [s for s in holdings if s != "gold_bees"]
+        new = [s for s in snap.head(top_n).index if s not in holdings][:max(top_n - len(kept), 0)]
+        if STOCK_ROLLOVER and new:
+            new = roll_over(new, snap.index.tolist(), cash, lambda s: (fast_price(s, buy_d) or 0) * BUY_COST, holdings)
+        price = {s: fast_price(s, buy_d) for s in kept + new}
+        wanted = [s for s in kept + new if price[s]]
+        slot = (cash + sum(holdings.get(s, 0) * price[s] for s in wanted)) / top_n
+        short = {s: max(slot - holdings.get(s, 0) * price[s], 0.0) for s in wanted}
+        need = sum(short.values())
+        share = min(1.0, cash / need) if need > 0 else 0.0
+
+        def buy(sym, qty):
+            px, old = price[sym], holdings.get(sym, 0)
+            holdings_buy_price[sym] = (holdings_buy_price.get(sym, px) * old + px * qty) / (old + qty)
+            holdings[sym] = old + qty
+            add_trade_row(buy_d, sym, "BUY_REENTER", qty, px, rank_of(sym))
+            bought.append({"symbol": sym, "qty": qty, "price": float(px), "rank": rank_of(sym), "action": "BUY_REENTER"})
+
+        budget = {s: short[s] * share for s in wanted}
+        for sym in wanted:
+            qty = int(max(budget[sym] - BUY_FLAT, 0) // (price[sym] * BUY_COST))
+            if qty > 0:
+                buy(sym, qty)
+        if REUSE_LEFTOVER_CASH_STATUS:
+            for sym in wanted:
+                if sym not in holdings and int(max(cash - BUY_FLAT, 0) // (price[sym] * BUY_COST)) > 0:
+                    buy(sym, int(max(min(cash, slot) - BUY_FLAT, 0) // (price[sym] * BUY_COST)) or 1)
+        return bought, sold
 
     # ===================================================
     # 4️⃣ Combine and Deduplicate Event Dates
@@ -940,6 +1039,8 @@ def ultra_backtest_v2_fastest_fixed_v3(
 
     state = initial_signal
     last_signal = initial_signal
+    # started in a weak market with a hedge asset to hold: still to be bought (see "weak start" below)
+    gold_pending = bool(EXIT_REGIME_FILTER_STATUS and UNCORRELATED_ASSET_STATUS and initial_signal == "Sell")
     regime_events: list[dict] = []
     stoploss_events: list[dict] = []
 
@@ -1004,7 +1105,7 @@ def ultra_backtest_v2_fastest_fixed_v3(
                     buy_d = trade_day(ev_date, True)
                     gpx = get_latest_index_price(df_gold, buy_d)
                     if gpx and gpx > 0:
-                        qty = int((cash * gold_alloc) // gpx)
+                        qty = int(max(cash * gold_alloc - BUY_FLAT, 0) // (gpx * GOLD_COST))
                         if qty > 0:
                             holdings["gold_bees"] = qty
                             add_trade_row(buy_d, "gold_bees", "BUY_GOLDBEES", qty, float(gpx))
@@ -1052,48 +1153,21 @@ def ultra_backtest_v2_fastest_fixed_v3(
                 buy_d = trade_day(ev_date, True)
                 snap = sigma_score_snapshot(ev_date)
                 event_bought_stocks = []
-                if not snap.empty and top_n > 0:
+                event_sold_on_buy = []
+                halves_held = FILTER_ACTION == "half_portfolio" and any(s != "gold_bees" for s in holdings)
+                if halves_held and not snap.empty and top_n > 0:
+                    event_bought_stocks, event_sold_on_buy = restore_full_portfolio(snap, buy_d)
+                elif not snap.empty and top_n > 0:
                     top_syms = snap.head(top_n).index.tolist()
                     candidates = [s for s in top_syms if holdings.get(s, 0) == 0]
+                    if STOCK_ROLLOVER:
+                        candidates = roll_over(candidates, snap.index.tolist(), cash, lambda s: (fast_price(s, buy_d) or 0) * BUY_COST, holdings)
                     print(f"  [BUY REENTER] top_n={top_n} | top_syms={top_syms} | already_held={[s for s in top_syms if holdings.get(s,0)>0]} | candidates={candidates}")
                     if candidates and cash > 0:
-                        # Pass 1: same fixed cash/len(candidates) slot every candidate
-                        # always got — identical to REUSE off. A candidate too expensive
-                        # for its own slot (qty=0) is tracked in `skipped`, not bought.
-                        fixed_alloc = cash / len(candidates)
-                        buy_block = []
-                        skipped = []
-                        leftover = 0.0
-                        for sym in candidates:
-                            p = fast_price(sym, buy_d)
-                            if p and p > 0:
-                                qty = int(fixed_alloc // p)
-                                if qty > 0:
-                                    holdings[sym] = qty
-                                    holdings_buy_price[sym] = float(p)
-                                    buy_block.append((sym, qty, float(p)))
-                                    leftover += fixed_alloc - qty * p
-                                else:
-                                    print(f"    [SKIP] {sym} — qty=0 (alloc={fixed_alloc:.2f}, price={p})")
-                                    skipped.append((sym, p))
-                                    leftover += fixed_alloc
-                            else:
-                                print(f"    [SKIP] {sym} — no price on {buy_d}")
-                        # REUSE_LEFTOVER_CASH_STATUS (Pass 2): spend the pooled leftover
-                        # buying the candidates Pass 1 skipped, in rank order — e.g. one
-                        # stock priced above its own slot (skipped) can still get bought
-                        # once enough other slots' unused cash has pooled up. Off by
-                        # default; every already-bought candidate's qty is untouched.
-                        if REUSE_LEFTOVER_CASH_STATUS:
-                            for sym, p in skipped:
-                                if leftover <= 0:
-                                    break
-                                qty = int(leftover // p)
-                                if qty > 0:
-                                    holdings[sym] = qty
-                                    holdings_buy_price[sym] = float(p)
-                                    buy_block.append((sym, qty, float(p)))
-                                    leftover -= qty * p
+                        buy_block = plan_buys(candidates, buy_d)
+                        for sym, qty, px in buy_block:
+                            holdings[sym] = qty
+                            holdings_buy_price[sym] = float(px)
                         for sym, qty, px in buy_block:
                             rank = int(snap.loc[sym, "rank"]) if "rank" in snap.columns else None
                             add_trade_row(buy_d, sym, "BUY_REENTER", qty, px, rank)
@@ -1111,13 +1185,45 @@ def ultra_backtest_v2_fastest_fixed_v3(
                     "buy_date": str(buy_d.date() if hasattr(buy_d, "date") else buy_d),
                     "gold_sold": event_gold_sold,
                     "stocks_bought": event_bought_stocks,
-                    "stocks_sold": [],
+                    "stocks_sold": event_sold_on_buy,
                     "stocks_skipped": [],
                     "gold_bought": None,
                 })
                 print(f"  [BUY SIGNAL DONE] Holdings after: {list(holdings.keys())} | Cash: {cash:.2f}")
                 state = "Buy"
                 last_signal = sig
+
+        # ==================================================
+        # Weak start: the backtest began while the market filter says Sell, so nothing was held and no
+        # signal change has bought the hedge asset yet. GOLD_AT_START buys it on the first day; otherwise
+        # it is bought on the first rebalance date, if the market is still weak that week. A Buy signal
+        # in the meantime ends this (the regime block above has already bought stocks).
+        # ==================================================
+        if gold_pending:
+            if state != "Sell" or "gold_bees" in holdings:
+                gold_pending = False
+            elif GOLD_AT_START or ev_date in effective_rebalance_dates:
+                gold_pending = False
+                buy_d = trade_day(ev_date, True)
+                gpx = get_latest_index_price(df_gold, buy_d)
+                if gpx and gpx > 0:
+                    qty = int(max(cash * gold_alloc - BUY_FLAT, 0) // (gpx * GOLD_COST))
+                    if qty > 0:
+                        holdings["gold_bees"] = qty
+                        add_trade_row(buy_d, "gold_bees", "BUY_GOLDBEES", qty, float(gpx))
+                        print(f"  [WEAK START] bought gold on {buy_d.date()} qty={qty} @ {gpx}")
+                        regime_events.append({
+                            "signal_date": str(ev_date.date()),
+                            "signal_day": ev_date.strftime("%A"),
+                            "signal": "Sell",
+                            "sell_date": "",
+                            "stocks_sold": [],
+                            "stocks_skipped": [],
+                            "gold_bought": {"symbol": "gold_bees", "qty": qty, "price": float(gpx), "date": str(buy_d.date())},
+                            "stocks_bought": [],
+                            "gold_sold": None,
+                            "note": "Backtest started in a weak market",
+                        })
 
         # ==================================================
         # Per-Stock Stop-Loss (checked every trading day)
@@ -1162,35 +1268,13 @@ def ultra_backtest_v2_fastest_fixed_v3(
                 if sl_snap is not None and not sl_snap.empty:
                     ranked_syms = sl_snap.index.tolist()  # already sorted by rank ascending
                     candidates = [s for s in ranked_syms if s not in holdings and s not in stopped_syms][: len(stopped_syms)]
+                    if STOCK_ROLLOVER:
+                        candidates = roll_over(candidates, sl_snap.index.tolist(), cash, lambda s: (fast_price(s, sl_buy_d) or 0) * BUY_COST, set(holdings) | set(stopped_syms))
                     if candidates and cash > 0:
-                        # See BUY_REENTER above: Pass 1 fixed-slot, Pass 2 (REUSE only)
-                        # backfills Pass-1-skipped candidates from the pooled leftover.
-                        fixed_alloc = cash / len(candidates)
-                        buy_block = []
-                        skipped = []
-                        leftover = 0.0
-                        for sym in candidates:
-                            p = fast_price(sym, sl_buy_d)
-                            if p and p > 0:
-                                qty = int(fixed_alloc // p)
-                                if qty > 0:
-                                    holdings[sym] = qty
-                                    holdings_buy_price[sym] = float(p)
-                                    buy_block.append((sym, qty, float(p)))
-                                    leftover += fixed_alloc - qty * p
-                                else:
-                                    skipped.append((sym, p))
-                                    leftover += fixed_alloc
-                        if REUSE_LEFTOVER_CASH_STATUS:
-                            for sym, p in skipped:
-                                if leftover <= 0:
-                                    break
-                                qty = int(leftover // p)
-                                if qty > 0:
-                                    holdings[sym] = qty
-                                    holdings_buy_price[sym] = float(p)
-                                    buy_block.append((sym, qty, float(p)))
-                                    leftover -= qty * p
+                        buy_block = plan_buys(candidates, sl_buy_d)
+                        for sym, qty, px in buy_block:
+                            holdings[sym] = qty
+                            holdings_buy_price[sym] = float(px)
                         for sym, qty, px in buy_block:
                             rank = int(sl_snap.loc[sym, "rank"]) if "rank" in sl_snap.columns else None
                             add_trade_row(sl_buy_d, sym, "BUY_STOPLOSS_REENTRY", qty, px, rank)
@@ -1249,35 +1333,13 @@ def ultra_backtest_v2_fastest_fixed_v3(
             remaining_slots = top_n - current_count
             if remaining_slots > 0:
                 candidates = [s for s in top_syms if s not in holdings][:remaining_slots]
+                if STOCK_ROLLOVER:
+                    candidates = roll_over(candidates, snap.index.tolist(), cash, lambda s: (fast_price(s, buy_d) or 0) * BUY_COST, holdings)
                 if candidates and cash > 0:
-                    # See BUY_REENTER above: Pass 1 fixed-slot, Pass 2 (REUSE only)
-                    # backfills Pass-1-skipped candidates from the pooled leftover.
-                    fixed_alloc = cash / len(candidates)
-                    buy_block = []
-                    skipped = []
-                    leftover = 0.0
-                    for sym in candidates:
-                        p = fast_price(sym, buy_d)
-                        if p and p > 0:
-                            qty = int(fixed_alloc // p)
-                            if qty > 0:
-                                holdings[sym] = qty
-                                holdings_buy_price[sym] = float(p)
-                                buy_block.append((sym, qty, float(p)))
-                                leftover += fixed_alloc - qty * p
-                            else:
-                                skipped.append((sym, p))
-                                leftover += fixed_alloc
-                    if REUSE_LEFTOVER_CASH_STATUS:
-                        for sym, p in skipped:
-                            if leftover <= 0:
-                                break
-                            qty = int(leftover // p)
-                            if qty > 0:
-                                holdings[sym] = qty
-                                holdings_buy_price[sym] = float(p)
-                                buy_block.append((sym, qty, float(p)))
-                                leftover -= qty * p
+                    buy_block = plan_buys(candidates, buy_d)
+                    for sym, qty, px in buy_block:
+                        holdings[sym] = qty
+                        holdings_buy_price[sym] = float(px)
                     for sym, qty, px in buy_block:
                         rank = int(snap.loc[sym, "rank"]) if "rank" in snap.columns else None
                         add_trade_row(buy_d, sym, "BUY_REBALANCE", qty, px, rank)
@@ -1318,6 +1380,8 @@ def ultra_backtest_v2_fastest_fixed_v3(
 
     metrics = {
         "invested_capital": float(initial_capital),
+        "total_charges": float(round(sum(charges_paid.values()), 2)),
+        "charges_breakdown": {k: float(round(v, 2)) for k, v in charges_paid.items()},
         "final_capital": float(round(final_val, 2)),
         "idle_cash": float(round(cash, 2)),
         "total_return": float(round(total_ret, 2)),
@@ -1481,12 +1545,8 @@ def ultra_backtest_v2_fastest_fixed_v3(
         avg_loss = losses["roi"].mean() if not losses.empty else 0.0
         bw = wins.loc[wins["roi"].idxmax()] if not wins.empty else None
         bl = losses.loc[losses["roi"].idxmin()] if not losses.empty else None
-        rr = (
-            (avg_win * (win_rate / 100.0)) /
-            (abs(avg_loss) * (1 - (win_rate / 100.0)))
-            if not losses.empty and 0 < win_rate < 100
-            else None
-        )
+        # Risk Reward: how much a winning trade makes on average for every 1 a losing trade loses
+        rr = (avg_win / abs(avg_loss)) if not wins.empty and not losses.empty and avg_loss != 0 else None
         years_bt = max(1e-9, (end_date - start_date).days / 365)
         avg_trades_per_year = total / years_bt
 

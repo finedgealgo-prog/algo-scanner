@@ -1,10 +1,11 @@
 import asyncio
-from typing import Any, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from features.auth import require_current_user
 
 from . import credits as scanner_credits
+from .fundamentals import router as fundamentals_router
 from pydantic import BaseModel
 
 from .service import (
@@ -56,7 +57,10 @@ from .service import (
 
 from .live_option_chain_collector import collector as _live_option_chain_collector
 
+from scanner.sector_filter import add_sectors
+
 router = APIRouter(prefix="/scanner", tags=["scanner"])
+router.include_router(fundamentals_router)  # /scanner/fundamentals/*
 
 
 class RunBacktestRequest(BaseModel):
@@ -75,6 +79,16 @@ class RunBacktestRequest(BaseModel):
     end_date: str = "2026-01-01"
     regime_filter_status: bool = True
     regime_filter: str = "supertrend_1_2_5"
+    # market filter: supertrend / ma / rsi / macd on weekly or monthly candles; see market_filter.py
+    regime_indicator: str = "supertrend"
+    regime_timeframe: str = "weekly"
+    regime_params: Dict[str, float] = {}
+    # market weak when the backtest starts: buy gold on day 1 (True) or on the first rebalance date (False)
+    gold_at_start: bool = False
+    # brokerage, taxes and slippage on every trade; off = none
+    charges_status: bool = False
+    brokerage_per_order: float = 0.0  # rupees; Kite delivery is 0
+    slippage_percent: float = 0.0
     regime_filter_action: str = "go_cash"
     regime_filter_indexes: str = "nifty_500"
     # index the equity curve is compared against; empty = the regime filter index
@@ -86,11 +100,13 @@ class RunBacktestRequest(BaseModel):
     max_price: Optional[float] = None
     stock_price_min: Optional[float] = None
     stock_price_max: Optional[float] = None
+    price_filter_status: Optional[bool] = None
     score_model: Optional[str] = "current"
     stoploss_status: bool = False
     stoploss_percent: Optional[float] = None
     stoploss_rebalance_timing: str = "same_day"
     reuse_leftover_cash: bool = False
+    stock_rollover: bool = False
 
 
 class BeesRatioBacktestRequest(BaseModel):
@@ -145,6 +161,32 @@ class SavePortfolioRequest(BaseModel):
 @router.get("/indexes")
 async def scanner_indexes() -> dict[str, Any]:
     return {"status": "success", "items": get_indexes()}
+
+@router.get("/index_closes")
+async def scanner_index_closes(
+    index: str = Query(..., description="Index value, e.g. nifty_50"),
+    from_date: str = Query(..., alias="from", description="YYYY-MM-DD"),
+    to_date: str = Query(..., alias="to", description="YYYY-MM-DD"),
+) -> dict[str, Any]:
+    """Daily closes of one index, from the local price data (the same data a backtest uses), for the
+    backtest result's benchmark dropdown. Starts 15 days before `from` so the first day has a close."""
+    from datetime import datetime, timedelta
+    from scanner.backtest_engine import drop_bad_ticks, load_index_daily
+    try:
+        start = datetime.strptime(from_date, "%Y-%m-%d")
+        end = datetime.strptime(to_date, "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="from and to must be YYYY-MM-DD.") from exc
+    frame = drop_bad_ticks(load_index_daily(index.strip().lower(), start - timedelta(days=15), end))
+    if frame is None or frame.empty:
+        return {"status": "no_data", "index": index, "items": []}
+    closes = frame["i_close_price"].astype(float)
+    return {
+        "status": "success",
+        "index": index,
+        "items": [{"date": d.strftime("%Y-%m-%d"), "close": round(float(v), 2)} for d, v in closes.items()],
+    }
+
 
 @router.get("/universes")
 async def scanner_universes() -> dict[str, Any]:
@@ -305,6 +347,13 @@ async def scanner_backfill_index_stocks_kite_tokens() -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/market_holidays")
+async def scanner_market_holidays() -> dict[str, Any]:
+    """Exchange holiday dates (YYYY-MM-DD), for working out the next rebalance day."""
+    from scanner.service import _load_market_holiday_dates
+    return {"status": "success", "dates": sorted(_load_market_holiday_dates())}
 
 
 @router.get("/sync_market_holidays")
@@ -497,7 +546,8 @@ async def scanner_eod_scoring_combained(body: EodScoringRequest) -> dict[str, An
 
 
 @router.post("/update_portfolio")
-async def scanner_update_portfolio(body: UpdatePortfolioRequest) -> dict[str, Any]:
+async def scanner_update_portfolio(body: UpdatePortfolioRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    scanner_credits.check_strategy_access(user, body.portfolio_strategy_id)
     try:
         return update_portfolio_investments(
             body.portfolio_strategy_id,
@@ -514,17 +564,24 @@ async def scanner_update_portfolio(body: UpdatePortfolioRequest) -> dict[str, An
 
 
 @router.post("/save_portfolio")
-async def scanner_save_portfolio(body: SavePortfolioRequest) -> dict[str, Any]:
+async def scanner_save_portfolio(body: SavePortfolioRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    scanner_credits.check_portfolio_quota(user)  # 403 once the user's portfolio cap is reached
     try:
-        return save_portfolio(body.portfolio_settings, body.invest_stock_data)
+        return save_portfolio(body.portfolio_settings, body.invest_stock_data, owner_id=str(user.get("_id") or ""), is_admin=bool(user.get("is_admin")))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+def _own_strategy(strategy_id: str, user: dict = Depends(require_current_user)) -> None:
+    """Routes keyed by a saved strategy: only its owner (or an admin) may open it."""
+    scanner_credits.check_strategy_access(user, strategy_id)
+
+
 @router.delete("/portfolio/{portfolio_id}")
-async def scanner_delete_portfolio(portfolio_id: str) -> dict[str, Any]:
+async def scanner_delete_portfolio(portfolio_id: str, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    scanner_credits.check_strategy_access(user, portfolio_id)
     try:
         return delete_portfolio(portfolio_id)
     except ValueError as exc:
@@ -540,22 +597,23 @@ async def scanner_portfolio_summary(
     portfolio_master_id: str = Query(default=""),
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=15, ge=1, le=200),
+    user: dict = Depends(require_current_user),
 ) -> dict[str, Any]:
     try:
-        return get_portfolio_summary_page(portfolio_master_id=portfolio_master_id, skip=skip, limit=limit)
+        return get_portfolio_summary_page(portfolio_master_id=portfolio_master_id, skip=skip, limit=limit, owner_id=scanner_credits.owner_scope(user))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.get("/get_portfolio")
-async def scanner_get_portfolio() -> list[dict[str, str]]:
+async def scanner_get_portfolio(user: dict = Depends(require_current_user)) -> list[dict[str, str]]:
     try:
-        return get_scanner_portfolio_options()
+        return get_scanner_portfolio_options(owner_id=scanner_credits.owner_scope(user))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.get("/portfolio_settings/{strategy_id}")
+@router.get("/portfolio_settings/{strategy_id}", dependencies=[Depends(_own_strategy)])
 async def scanner_portfolio_settings(strategy_id: str) -> dict[str, Any]:
     try:
         return get_portfolio_settings(strategy_id)
@@ -567,10 +625,10 @@ async def scanner_portfolio_settings(strategy_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.get("/detailPortfolio/{strategy_id}")
+@router.get("/detailPortfolio/{strategy_id}", dependencies=[Depends(_own_strategy)])
 async def scanner_portfolio_detail(strategy_id: str) -> dict[str, Any]:
     try:
-        return get_portfolio_detail(strategy_id)
+        return add_sectors(get_portfolio_detail(strategy_id))
     except ValueError as exc:
         message = str(exc)
         status_code = 404 if "not found" in message.lower() else 400
@@ -579,10 +637,10 @@ async def scanner_portfolio_detail(strategy_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.get("/combainedDetailPortfolio/{strategy_id}")
+@router.get("/combainedDetailPortfolio/{strategy_id}", dependencies=[Depends(_own_strategy)])
 async def scanner_combained_portfolio_detail(strategy_id: str) -> dict[str, Any]:
     try:
-        return get_combained_portfolio_detail(strategy_id)
+        return add_sectors(get_combained_portfolio_detail(strategy_id))
     except ValueError as exc:
         message = str(exc)
         status_code = 404 if "not found" in message.lower() else 400
@@ -591,7 +649,7 @@ async def scanner_combained_portfolio_detail(strategy_id: str) -> dict[str, Any]
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.get("/portfolioTrend/{strategy_id}")
+@router.get("/portfolioTrend/{strategy_id}", dependencies=[Depends(_own_strategy)])
 async def scanner_portfolio_trend(strategy_id: str) -> dict[str, Any]:
     try:
         return get_portfolio_trend(strategy_id)
@@ -603,10 +661,10 @@ async def scanner_portfolio_trend(strategy_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.get("/live_prices/strategy/{strategy_id}")
+@router.get("/live_prices/strategy/{strategy_id}", dependencies=[Depends(_own_strategy)])
 async def scanner_live_portfolio(strategy_id: str) -> dict[str, Any]:
     try:
-        return get_live_portfolio(strategy_id)
+        return add_sectors(get_live_portfolio(strategy_id))
     except ValueError as exc:
         message = str(exc)
         status_code = 404 if "not found" in message.lower() else 400
@@ -615,10 +673,10 @@ async def scanner_live_portfolio(strategy_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.get("/live_prices/combained_strategy/{strategy_id}")
+@router.get("/live_prices/combained_strategy/{strategy_id}", dependencies=[Depends(_own_strategy)])
 async def scanner_live_combained_portfolio(strategy_id: str) -> dict[str, Any]:
     try:
-        return get_live_combained_portfolio(strategy_id)
+        return add_sectors(get_live_combained_portfolio(strategy_id))
     except ValueError as exc:
         message = str(exc)
         status_code = 404 if "not found" in message.lower() else 400
@@ -627,7 +685,7 @@ async def scanner_live_combained_portfolio(strategy_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.get("/prtfolio/rebalance/{strategy_id}")
+@router.get("/prtfolio/rebalance/{strategy_id}", dependencies=[Depends(_own_strategy)])
 async def scanner_rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
     try:
         return rebalance_portfolio(strategy_id)
@@ -637,7 +695,7 @@ async def scanner_rebalance_portfolio(strategy_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.get("/prtfolio/combained_rebalance/{strategy_id}")
+@router.get("/prtfolio/combained_rebalance/{strategy_id}", dependencies=[Depends(_own_strategy)])
 async def scanner_rebalance_combained_portfolio(strategy_id: str) -> dict[str, Any]:
     try:
         return rebalance_combained_portfolio(strategy_id)
@@ -647,7 +705,7 @@ async def scanner_rebalance_combained_portfolio(strategy_id: str) -> dict[str, A
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.get("/prtfolio/invest_goldbees/{strategy_id}")
+@router.get("/prtfolio/invest_goldbees/{strategy_id}", dependencies=[Depends(_own_strategy)])
 async def scanner_invest_goldbees(strategy_id: str) -> dict[str, Any]:
     try:
         return invest_goldbees_strategy(strategy_id)
@@ -657,7 +715,7 @@ async def scanner_invest_goldbees(strategy_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-@router.get("/prtfolio/exit_goldbees/{strategy_id}")
+@router.get("/prtfolio/exit_goldbees/{strategy_id}", dependencies=[Depends(_own_strategy)])
 async def scanner_exit_goldbees(strategy_id: str) -> dict[str, Any]:
     try:
         return exit_goldbees_strategy(strategy_id)
@@ -795,12 +853,24 @@ async def scanner_run_backtest_multi(body: dict[str, Any], user: dict = Depends(
 class ScannerAccessSettingsRequest(BaseModel):
     daily_credits: Optional[int] = None
     investor_scanner_enabled: Optional[bool] = None
+    credit_mode: Optional[str] = None               # "daily" | "one_time"
+    portfolio_limit_enabled: Optional[bool] = None  # False = unlimited portfolios
+    portfolio_limit: Optional[int] = None
+    eod_score_enabled: Optional[bool] = None
+    portfolio_menu_enabled: Optional[bool] = None
 
 
 class ScannerUserAccessRequest(BaseModel):
     scanner_enabled: Optional[bool] = None
     daily_credits: Optional[int] = None      # None = leave as is
     clear_daily_credits: bool = False        # True = remove the user's own figure (global applies)
+    credit_mode: Optional[str] = None        # user's own mode ("daily" | "one_time")
+    portfolio_limit_enabled: Optional[bool] = None
+    portfolio_limit: Optional[int] = None
+    eod_score_enabled: Optional[bool] = None
+    portfolio_menu_enabled: Optional[bool] = None
+    clear_menus: bool = False                # True = remove the user's own menu switches (global applies)
+    clear_portfolio: bool = False            # True = remove the user's own portfolio cap (global applies)
 
 
 @router.get("/access/me")
@@ -817,7 +887,11 @@ def scanner_access_settings(user: dict = Depends(require_current_user)) -> dict[
 
 @router.put("/access/settings")
 def scanner_access_settings_update(body: ScannerAccessSettingsRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
-    return scanner_credits.update_settings(user, body.daily_credits, body.investor_scanner_enabled)
+    return scanner_credits.update_settings(
+        user, body.daily_credits, body.investor_scanner_enabled,
+        body.credit_mode, body.portfolio_limit_enabled, body.portfolio_limit,
+        body.eod_score_enabled, body.portfolio_menu_enabled,
+    )
 
 
 @router.get("/access/users")
@@ -832,4 +906,11 @@ def scanner_access_user_update(user_id: str, body: ScannerUserAccessRequest, use
         user, user_id, body.scanner_enabled,
         body.daily_credits if body.daily_credits is not None else ...,
         clear_credits=body.clear_daily_credits,
+        credit_mode=body.credit_mode,
+        portfolio_limit_enabled=body.portfolio_limit_enabled,
+        portfolio_limit=body.portfolio_limit,
+        clear_portfolio=body.clear_portfolio,
+        eod_score_enabled=body.eod_score_enabled,
+        portfolio_menu_enabled=body.portfolio_menu_enabled,
+        clear_menus=body.clear_menus,
     )
