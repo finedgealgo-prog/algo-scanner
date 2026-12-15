@@ -2032,6 +2032,8 @@ _SCANNER_SNAPSHOT_IST = timezone(timedelta(hours=5, minutes=30))
 # close. Source: Angel One market quotes when configured (scanner.service); the 19:00 bhavcopy
 # run (now 18:00) then overwrites the same rows with NSE's official file.
 _SCANNER_SNAPSHOT_HOUR_IST = 16
+# Off: only the 18:00 NSE bhavcopy sync runs daily now (official close prices, all stocks). Set True to bring the 16:50 quote snapshot back.
+_SCANNER_SNAPSHOT_ENABLED = False
 _SCANNER_SNAPSHOT_MINUTE_IST = 50
 
 
@@ -2050,6 +2052,10 @@ async def _auto_daily_scanner_snapshot():
     collection _previous_session_close() already checks.
     """
     import asyncio
+
+    if not _SCANNER_SNAPSHOT_ENABLED:
+        log.info("[SCANNER SNAPSHOT] 16:50 auto run is switched off (only the 18:00 bhavcopy sync runs).")
+        return
 
     async def _loop():
         from scanner.service import sync_scanner_daily_market_snapshot
