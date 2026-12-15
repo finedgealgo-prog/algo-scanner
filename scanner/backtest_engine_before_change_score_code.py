@@ -591,6 +591,9 @@ def ultra_backtest_v2_fastest_fixed_v3(
     REGIME_MONDAY_ONLY=False,              # True = check only on Monday | False = if Monday holiday, use next trading day same week
     UNIVERSE_INDEXES=None,
     SAVE_EXCEL=False,
+    MIN_PRICE=None,  # price filter on buying: new buys (rebalance / re-entry / stop-loss refill)
+    MAX_PRICE=None,  # must be priced in this range; held stocks are not sold for leaving it
+    STOCK_ROLLOVER=False,  # a stock too expensive for its slot gives it to the next ranked one (see rollover.py)
 ):
     print("REBALANCE_FREQUENCY",REBALANCE_FREQUENCY,"INDICATOR_NAME",INDICATOR_NAME,"INDICATOR_PARAMS",INDICATOR_PARAMS)
     """
@@ -604,6 +607,7 @@ def ultra_backtest_v2_fastest_fixed_v3(
     """
 
     import numpy as np, pandas as pd, re, time, os
+    from scanner.rollover import roll_over
     from openpyxl import Workbook
     t0 = time.time()
     
@@ -876,7 +880,7 @@ def ultra_backtest_v2_fastest_fixed_v3(
     # ------------------------------------------------------
     _snap_cache: dict = {}
 
-    def sigma_score_snapshot(ev_date: pd.Timestamp):
+    def _full_score_snapshot(ev_date: pd.Timestamp):
         if ev_date in _snap_cache:
             return _snap_cache[ev_date]
 
@@ -947,6 +951,28 @@ def ultra_backtest_v2_fastest_fixed_v3(
         _snap_cache[ev_date] = result
         return result
 
+    def sigma_score_snapshot(ev_date: pd.Timestamp):
+        """Ranking used for trading. With a price filter, a stock can only be bought while it is
+        priced in range; a stock already held stays in the ranking whatever its price, so it is
+        sold only when its rank falls past EXIT_RANK."""
+        full = _full_score_snapshot(ev_date)
+        if full.empty or not (MIN_PRICE or MAX_PRICE):
+            return full
+        # both the close the stock was scored on and the price it would be bought at today
+        # must be in range, so no buy is ever recorded outside it
+        scored_at = full["ch_closing_price"].to_numpy(dtype=float)
+        bought_at = np.array([fast_price(sym, ev_date) or 0.0 for sym in full.index], dtype=float)
+        in_range = np.ones(len(full), dtype=bool)
+        for price in (scored_at, bought_at):
+            in_range &= price >= (MIN_PRICE or 0)
+            if MAX_PRICE:
+                in_range &= price <= MAX_PRICE
+        pool = full[in_range | full.index.isin(list(holdings))].copy()
+        if pool.empty:
+            return pd.DataFrame()
+        pool["rank"] = range(1, len(pool) + 1)  # `full` is already in rank order
+        return pool
+
     # ===================================================
     # 4️⃣ Combine and Deduplicate Event Dates
     # ===================================================
@@ -983,6 +1009,8 @@ def ultra_backtest_v2_fastest_fixed_v3(
         snap0 = sigma_score_snapshot(first_trading_day)
         if not snap0.empty and top_n > 0:
             top_syms = snap0.head(top_n).index.tolist()
+            if STOCK_ROLLOVER:
+                top_syms = roll_over(top_syms, snap0.head(EXIT_RANK).index.tolist(), cash, lambda s: snap0.loc[s, "ch_closing_price"], holdings)
             alloc = cash / len(top_syms)
             for sym in top_syms:
                 p = snap0.loc[sym, "ch_closing_price"]
@@ -1169,6 +1197,8 @@ def ultra_backtest_v2_fastest_fixed_v3(
                 if not snap.empty and top_n > 0:
                     top_syms = snap.head(top_n).index.tolist()
                     candidates = [s for s in top_syms if holdings.get(s, 0) == 0]
+                    if STOCK_ROLLOVER:
+                        candidates = roll_over(candidates, snap.head(EXIT_RANK).index.tolist(), cash, lambda s: fast_price(s, buy_d), holdings)
                     print(f"  [BUY REENTER] top_n={top_n} | top_syms={top_syms} | already_held={[s for s in top_syms if holdings.get(s,0)>0]} | candidates={candidates}")
                     if candidates and cash > 0:
                         alloc = cash / len(candidates)
@@ -1250,6 +1280,8 @@ def ultra_backtest_v2_fastest_fixed_v3(
             remaining_slots = top_n - current_count
             if remaining_slots > 0:
                 candidates = [s for s in top_syms if s not in holdings][:remaining_slots]
+                if STOCK_ROLLOVER:
+                    candidates = roll_over(candidates, snap.head(EXIT_RANK).index.tolist(), cash, lambda s: fast_price(s, buy_d), holdings)
                 if candidates and cash > 0:
                     alloc = cash / len(candidates)
                     buy_block = []

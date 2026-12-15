@@ -2671,7 +2671,8 @@ def _load_meta(
     meta["universe"] = ",".join(sorted(index_names)) if index_names else ""
 
     meta = meta[meta["symbol"] != ""]
-    if sectors:
+    # every sector selected means the same as none: stocks without a sector stay in
+    if sectors and not {item["value"] for item in get_sectors()} <= set(sectors):
         meta = meta[meta["sector"].isin(sectors)]
     meta = meta.drop_duplicates(subset=["symbol"], keep="first").reset_index(drop=True)
     return meta[["symbol", "sector", "universe"]]
@@ -3699,8 +3700,8 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     exit_rank = int(payload.get("exit_rank", 40))
     rebalance_frequency = str(payload.get("rebalance_frequency", "Monthly"))
     rebalance_day = int(payload.get("rebalance_date", 10))
-    min_price = payload.get("min_price")
-    max_price = payload.get("max_price")
+    from scanner.price_filter import price_bounds
+    min_price, max_price = price_bounds(payload)
     formula = str(payload.get("formula", DEFAULT_FORMULA)).strip() or DEFAULT_FORMULA
     strategy_name = str(payload.get("strategy_name", "My Strategy")).strip() or "My Strategy"
 
@@ -3730,13 +3731,15 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     print(f"Gold: {uncorrelated_asset_type} alloc={gold_alloc:.0%} | Start: {start_dt.date()} | End: {end_dt.date()}")
 
     # Load data
-    stock_symbols = get_universe_stocks(indexes)
+    from scanner.sector_filter import symbols_in_sectors
+    stock_symbols = symbols_in_sectors(get_universe_stocks(indexes), payload.get("sectors"))
     print(f"Loaded {len(stock_symbols)} symbols.")
 
     df_index = load_index_daily(regime_filter_indexes, start_dt, end_dt)
     df_gold = load_index_daily(uncorrelated_asset_type, start_dt, end_dt)
     extended_start = pd.Timestamp(start_dt) - pd.Timedelta(days=500)
-    df_stocks = load_stocks_bulk(stock_symbols, extended_start, end_dt, min_price, max_price)
+    # full price history: the price filter is applied per scoring date inside the engine
+    df_stocks = load_stocks_bulk(stock_symbols, extended_start, end_dt)
 
     print("Running backtest...")
     (
@@ -3776,6 +3779,9 @@ def run_scanner_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         REBALANCE_FREQUENCY=rebalance_frequency,
         REBALANCE_DAY_OR_WEEK=rebalance_day,
         UNIVERSE_INDEXES=indexes,
+        MIN_PRICE=min_price,
+        MAX_PRICE=max_price,
+        STOCK_ROLLOVER=bool(payload.get("stock_rollover", False)),
     )
 
     # Serialize closed_trades_df — convert Timestamps to ISO strings for JSON safety
