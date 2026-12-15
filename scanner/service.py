@@ -66,6 +66,10 @@ PORTFOLIO_MASTER_COLLECTION = "scanner_portfolio"
 INVESTMENT_COLLECTION = "scanner_investment_portfolio"
 STOCKS_COLLECTION = "scanner_stocks_list"
 HISTORY_COLLECTION = "scanner_stock_historical_data"
+# The bhavcopy sync writes the stocks list AND every other stock that already has recent history rows,
+# so the ~1,100-stock history keeps growing daily instead of dropping to the ~750 on the list.
+SYNC_ALL_KNOWN_STOCKS = True
+KNOWN_STOCKS_LOOKBACK_DAYS = 45
 INDEX_HISTORY_COLLECTION = "scanner_index_historical_data"
 INDEX_STOCKS_COLLECTION = "scanner_index_stocks"
 MARKET_HOLIDAYS_COLLECTION = "market_holidays"
@@ -2046,6 +2050,20 @@ def _sync_scanner_historical_from_bhavcopy(
     dates_missing: list[str] = []
     stop_reason = ""
 
+    # stocks that have recent history but are not on the stocks list: keep them syncing too
+    extra_tokens: dict[str, Any] = {}
+    if SYNC_ALL_KNOWN_STOCKS:
+        listed = {_resolve_stock_kite_token(r)[0] for r in stock_rows}
+        since = (datetime.now(timezone.utc) - timedelta(days=KNOWN_STOCKS_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+        for r in stock_collection.aggregate([
+            {"$match": {"ch_timestamp": {"$gte": since}}},
+            {"$sort": {"ch_timestamp": -1}},
+            {"$group": {"_id": "$h_symbol", "token": {"$first": "$token"}}},
+        ]):
+            if r["_id"] and r["_id"] not in listed:
+                extra_tokens[str(r["_id"])] = r.get("token")
+        progress_print(f"➕ {len(extra_tokens)} more stocks with recent history will be synced besides the stocks list")
+
     for day_no, date_str in enumerate(sorted(target_dates), start=1):
         if _historical_sync_stop_requested:
             stop_reason = "Stopped by user request."
@@ -2095,6 +2113,28 @@ def _sync_scanner_historical_from_bhavcopy(
                 }},
                 upsert=True,
             ))
+            stock_symbols_written.add(symbol)
+
+        for symbol, token in extra_tokens.items():
+            candle = stocks.get(symbol)
+            if not candle or candle["close"] <= 0:
+                continue
+            mult = adjustment_multiplier(db, symbol, date_str, adj_cache)
+            prev_mult = adjustment_multiplier(db, symbol, prev_day_str, adj_cache)
+            fields = {
+                "h_symbol": symbol,
+                "ch_timestamp": date_str,
+                "ch_series": candle["series"],
+                "ch_opening_price": round(candle["open"] * mult, 2),
+                "ch_high_price": round(candle["high"] * mult, 2),
+                "ch_low_price": round(candle["low"] * mult, 2),
+                "ch_closing_price": round(candle["close"] * mult, 2),
+                "ch_volume": int(round(candle["volume"] / mult)) if mult else candle["volume"],
+                "ch_previous_cls_price": round(candle["prev_close"] * prev_mult, 2) if candle["prev_close"] else None,
+            }
+            if token:
+                fields["token"] = token
+            stock_ops.append(UpdateOne({"h_symbol": symbol, "ch_timestamp": date_str}, {"$set": fields}, upsert=True))
             stock_symbols_written.add(symbol)
 
         index_ops: list[UpdateOne] = []
