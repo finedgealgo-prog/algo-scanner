@@ -326,6 +326,12 @@ def _scanner_historical_sync_worker(
     try:
         result = sync_scanner_historical_data(start_date, end_date, use_universe_list=use_universe_list, source=source)
         _historical_sync_last_result = result
+        # EOD Score / backtests / Sync Status read the parquet, so bring it up to date after a manual run too
+        try:
+            from parquet_append import append_new_days
+            append_new_days()
+        except Exception as exc:  # the Mongo sync itself succeeded; just say the parquet step failed
+            _historical_sync_last_result = {**result, "parquet_error": str(exc)}
     except Exception as exc:
         _historical_sync_last_result = {
             "status": "error",
