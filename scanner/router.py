@@ -435,6 +435,55 @@ async def scanner_stop_historical_data_sync() -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@router.get("/data_range")
+async def scanner_data_range(user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    """First and last date with saved data; the EOD Score and Backtest calendars only allow dates in between."""
+    from scanner.sync_status import get_data_range
+    try:
+        return await asyncio.to_thread(get_data_range)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/sync_status")
+async def scanner_sync_status(days: int = Query(default=30, ge=1, le=400), user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    """Per-date stock + index sync counts and status (admin / sub-admin only)."""
+    scanner_credits.require_manager(user)
+    from scanner.sync_status import get_sync_overview
+    try:
+        return await asyncio.to_thread(get_sync_overview, days)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class ManualSyncRequest(BaseModel):
+    start_date: str
+    end_date: str
+
+
+@router.post("/sync_status/run")
+async def scanner_manual_sync(body: ManualSyncRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    """Manual NSE bhavcopy sync of a date range, started in the background (admin / sub-admin only).
+    Same job as the daily 18:00 run; watch progress on the Sync Status page."""
+    from datetime import date as _date, datetime as _dt, timedelta as _td, timezone as _tz
+    scanner_credits.require_manager(user)
+    try:
+        start, end = _date.fromisoformat(body.start_date), _date.fromisoformat(body.end_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Dates must be YYYY-MM-DD.")
+    today = _dt.now(_tz.utc).astimezone(_tz(_td(hours=5, minutes=30))).date()
+    if start > end:
+        raise HTTPException(status_code=400, detail="Start date is after the end date.")
+    if end > today:
+        raise HTTPException(status_code=400, detail="End date can't be in the future.")
+    if (end - start).days > 60:
+        raise HTTPException(status_code=400, detail="Sync at most 60 days at a time.")
+    try:
+        return start_scanner_historical_data_sync(start.isoformat(), end.isoformat(), source="bhavcopy")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.get("/historical_data_sync_status")
 async def scanner_historical_data_sync_status() -> dict[str, Any]:
     try:

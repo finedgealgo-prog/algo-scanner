@@ -2030,7 +2030,7 @@ async def _live_collector_market_hours_schedule() -> None:
 _SCANNER_SNAPSHOT_IST = timezone(timedelta(hours=5, minutes=30))
 # 16:50 IST — after NSE's closing session (15:40-16:00), so the quote's last price is the day's
 # close. Source: Angel One market quotes when configured (scanner.service); the 19:00 bhavcopy
-# run then overwrites the same rows with NSE's official file.
+# run (now 18:00) then overwrites the same rows with NSE's official file.
 _SCANNER_SNAPSHOT_HOUR_IST = 16
 _SCANNER_SNAPSHOT_MINUTE_IST = 50
 
@@ -2093,7 +2093,7 @@ async def _auto_daily_scanner_snapshot():
     asyncio.create_task(_loop())
 
 
-_BHAVCOPY_SYNC_START_HHMM = (19, 0)    # NSE publishes bhavcopy ~18:00-19:00 IST
+_BHAVCOPY_SYNC_START_HHMM = (18, 0)    # NSE publishes bhavcopy ~18:00-19:00 IST; first try at 18:00, then every 30 min
 _BHAVCOPY_SYNC_GIVE_UP_HHMM = (22, 0)  # stop retrying today's file after this
 _BHAVCOPY_SYNC_RETRY_SECONDS = 30 * 60
 _BHAVCOPY_SYNC_CATCHUP_DAYS = 7
