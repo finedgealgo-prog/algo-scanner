@@ -446,7 +446,7 @@ async def scanner_data_range(user: dict = Depends(require_current_user)) -> dict
 
 
 @router.get("/sync_status")
-async def scanner_sync_status(days: int = Query(default=30, ge=1, le=400), user: dict = Depends(require_current_user)) -> dict[str, Any]:
+async def scanner_sync_status(days: int = Query(default=30, ge=1, le=4000), user: dict = Depends(require_current_user)) -> dict[str, Any]:
     """Per-date stock + index sync counts and status (admin / sub-admin only)."""
     scanner_credits.require_manager(user)
     from scanner.sync_status import get_sync_overview
