@@ -2107,6 +2107,9 @@ def ultra_backtest_v2_fastest_fixed_v3(
             "positions": s["positions"],
         } for s in snapshots
     ])
+    # These are filled inside the try below. If anything there fails (e.g. a one-day range has no daily rows) the
+    # function still returns them — empty — instead of crashing with "referenced before assignment".
+    daily_json, weekly_json, monthly_final_json, yearly_final_json, quarterly_json, monthly_closed_json = [], [], [], [], [], []
     # ------------------------------------------------------
     #  📌 Unified Daily PnL & Positions Calculation (with buy_date + extra summary cols)
     # ------------------------------------------------------

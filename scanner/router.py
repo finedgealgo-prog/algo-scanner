@@ -573,7 +573,8 @@ async def scanner_previous_universe_stocks(filter_symbol: str) -> dict[str, Any]
 
 
 @router.post("/eod_scoring")
-async def scanner_eod_scoring(body: EodScoringRequest) -> dict[str, Any]:
+async def scanner_eod_scoring(body: EodScoringRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    scanner_credits.check_formulas(user, body.formula)
     try:
         result = generate_stock_scores(body.model_dump())
     except ValueError as exc:
@@ -584,7 +585,8 @@ async def scanner_eod_scoring(body: EodScoringRequest) -> dict[str, Any]:
 
 
 @router.post("/eod_scoring_combained")
-async def scanner_eod_scoring_combained(body: EodScoringRequest) -> dict[str, Any]:
+async def scanner_eod_scoring_combained(body: EodScoringRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    scanner_credits.check_formulas(user, body.formula, body.formula_1)
     try:
         result = generate_combained_stock_scores(body.model_dump())
     except ValueError as exc:
@@ -630,7 +632,7 @@ def _own_strategy(strategy_id: str, user: dict = Depends(require_current_user)) 
 
 @router.delete("/portfolio/{portfolio_id}")
 async def scanner_delete_portfolio(portfolio_id: str, user: dict = Depends(require_current_user)) -> dict[str, Any]:
-    scanner_credits.check_strategy_access(user, portfolio_id)
+    scanner_credits.check_strategy_access(user, portfolio_id, allow_locked=True)  # a locked portfolio can still be deleted
     try:
         return delete_portfolio(portfolio_id)
     except ValueError as exc:
@@ -649,7 +651,7 @@ async def scanner_portfolio_summary(
     user: dict = Depends(require_current_user),
 ) -> dict[str, Any]:
     try:
-        return get_portfolio_summary_page(portfolio_master_id=portfolio_master_id, skip=skip, limit=limit, owner_id=scanner_credits.owner_scope(user))
+        return get_portfolio_summary_page(portfolio_master_id=portfolio_master_id, skip=skip, limit=limit, owner_id=scanner_credits.owner_scope(user), locked_ids=scanner_credits.locked_strategy_ids(user))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -776,6 +778,7 @@ async def scanner_exit_goldbees(strategy_id: str) -> dict[str, Any]:
 
 @router.post("/run_backtest")
 async def scanner_run_backtest(body: RunBacktestRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    scanner_credits.check_formulas(user, body.formula)  # 403 when the plan does not include a metric used
     ticket = scanner_credits.consume(user)  # 1 credit per backtest (429 when today's are used up)
     try:
         payload = body.model_dump()
@@ -880,6 +883,7 @@ async def scanner_parse_file_input(
 
 @router.post("/run_backtest_multi")
 async def scanner_run_backtest_multi(body: dict[str, Any], user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    scanner_credits.check_formulas(user, *[s.get("formula") for s in (body.get("strategies") or []) if isinstance(s, dict)])
     ticket = scanner_credits.consume(user)  # 1 credit per backtest (429 when today's are used up)
     try:
         strategies = body.get("strategies")
@@ -926,6 +930,11 @@ class ScannerUserAccessRequest(BaseModel):
 def scanner_access_me(user: dict = Depends(require_current_user)) -> dict[str, Any]:
     """The caller's credits today and whether the scanner menu is on for them."""
     return scanner_credits.status(user)
+
+
+@router.get("/trial/me")
+def scanner_trial_me(user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    return scanner_credits.trial_info(str(user.get("_id") or ""))
 
 
 @router.get("/access/settings")

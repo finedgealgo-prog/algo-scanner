@@ -4878,6 +4878,7 @@ def get_portfolio_summary_page(
     skip: int = 0,
     limit: int = 15,
     owner_id: str | None = None,
+    locked_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Fast, un-cached page of portfolio snapshots - only fetches investments/quotes
     for the requested page so the list can render immediately instead of waiting on
@@ -4894,7 +4895,21 @@ def get_portfolio_summary_page(
     safe_limit = max(1, min(200, int(limit or 15)))
 
     portfolios, total = _load_portfolio_docs(portfolio_filter, skip=safe_skip, limit=safe_limit)
-    items = _snapshots_for_portfolios(portfolios)
+    locked = locked_ids or set()
+    if not locked:
+        items = _snapshots_for_portfolios(portfolios)
+    else:
+        # Portfolios over the plan limit: only an id + "locked" goes out — no name, stocks or values,
+        # so nothing can be un-blurred in the browser. Their snapshots are not even built.
+        open_docs = [d for d in portfolios if str(d.get("_id")) not in locked]
+        by_id = {str(s.get("portfolio_id")): s for s in _snapshots_for_portfolios(open_docs)}
+        items = []
+        for d in portfolios:
+            pid = str(d.get("_id"))
+            if pid in locked:
+                items.append({"portfolio_id": pid, "locked": True})
+            elif pid in by_id:
+                items.append(by_id[pid])
     return {
         "items": items,
         "total": total,
