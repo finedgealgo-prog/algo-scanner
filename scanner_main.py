@@ -56,6 +56,13 @@ from chart_api import router as chart_router  # noqa: E402
 
 app.include_router(chart_router)
 
+# ── Subscription plans (my-plan / plan catalogue / admin plan editor) ────────
+# The logic lives in ../algo-2_0/shared/plans (this folder's `shared` symlink) and is the same code
+# algo.simulator serves — edit it there, not here.
+from shared.plans.router import router as plans_router  # noqa: E402
+
+app.include_router(plans_router)
+
 
 # ── FNO stocks / MCX commodities (moved from algo.websocket 2026-08-20 —
 # see fno_stocks.py/mcx_commodities.py docstrings for why) ─────────────────
