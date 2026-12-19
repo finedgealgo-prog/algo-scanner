@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from features.auth import require_current_user
 
 from . import credits as scanner_credits
+from . import backtest_history
 from .fundamentals import router as fundamentals_router
 from pydantic import BaseModel
 
@@ -799,6 +800,39 @@ async def scanner_run_backtest(body: RunBacktestRequest, user: dict = Depends(re
     except Exception as exc:
         scanner_credits.refund(ticket)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class BacktestHistoryRequest(BaseModel):
+    form: Dict[str, Any]
+    summary: Optional[Dict[str, Any]] = None
+    result: Optional[Dict[str, Any]] = None
+
+
+@router.get("/backtest_history")
+async def scanner_backtest_history(user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    return {"items": backtest_history.listing(user)}
+
+
+@router.post("/backtest_history")
+async def scanner_backtest_history_add(body: BacktestHistoryRequest, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    return backtest_history.add(user, body.form, body.summary, body.result)
+
+
+@router.get("/backtest_history/{item_id}")
+async def scanner_backtest_history_one(item_id: str, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    item = backtest_history.get(user, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="This history item was not found.")
+    if not item.get("result"):
+        raise HTTPException(status_code=410, detail="This saved result expired (results are kept for 6 hours). Run the backtest again.")
+    return item
+
+
+@router.delete("/backtest_history/{item_id}")
+async def scanner_backtest_history_delete(item_id: str, user: dict = Depends(require_current_user)) -> dict[str, Any]:
+    if not backtest_history.remove(user, item_id):
+        raise HTTPException(status_code=404, detail="History item not found.")
+    return {"ok": True}
 
 
 @router.post("/bees_ratio_backtest")
